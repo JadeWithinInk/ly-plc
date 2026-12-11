@@ -39,7 +39,7 @@ impl Snap7 {
     }
 
     fn spawn(&mut self) {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/s7_server.py");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/s7_server.py");
         let child = Command::new(&self.python)
             .args([script, "--port", &self.port.to_string()])
             .stdin(Stdio::null())

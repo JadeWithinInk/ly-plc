@@ -1,0 +1,515 @@
+# AI 辅助 PLC 调试与编程：总体设计（草案）
+
+状态：讨论稿　｜　日期：2026-12-11　｜　范围：ly-plc 仓库及其在业务软件中的嵌入方式
+
+## 1. 目标与非目标
+
+### 目标
+
+1. **在现有业务软件和 PLC 上，让 AI 能操作双方、模拟其中任一方做验证、排查交互错误。**
+2. **让 AI 能对 PLC 下载程序并做真机调试**：生成 PLC 侧声明 → 编译 → 下载 → 自动验收。
+
+### 约束
+
+- 品牌先只支持西门子 S7，后续再扩展到其他 PLC。模型层和协议层不能写死 S7。
+- 程序下载走 TIA Portal Openness。
+- 业务软件（Rust + Tauri，首个落地对象是 ly-gluesight）可以修改，可以嵌入 MCP。
+- 视觉算法平台 LyFlow 是独立运行的完整 MCP server，不并入业务软件。
+
+### 非目标
+
+- 不在本仓库实现 PLC 程序的运行环境（软 PLC 或 IEC 61131-3 解释器）。验证 PLC 程序使用 PLCSIM Advanced 或真机。
+- 不在本仓库调用 TIA Openness（它是 .NET 接口，需要本机装有 TIA Portal）。这部分放在独立的工程适配器仓库，见第 10 节。
+- 不做给 AI 用的通用 CLI。AI 的入口只有 MCP；`examples/probe.rs` 保留为开发时的小工具。
+
+## 2. 现状
+
+### 2.1 ly-plc
+
+- 引擎：串行化的驱动锁、按区域合并读取、断线重连、心跳；提供 `read_now`、`write_point_verified`、`poll_now`。
+- `poll_count` 的语义：读到它大于写入时记下的值，缓存里的值就一定是写入之后读到的。
+- 错误已分类：`PlcError` 带 kind，`is_link()` 区分链路类错误。
+- SQLite 日志库，带 `context` 关联列。
+- 测试：有进程内的 S7 测试服务端（`tests/support`），也有对着 snap7 的端到端测试。
+
+**缺口：**
+- 点位只有地址和类型，没有含义（枚举值代表什么、由谁写）。
+- 交互规则只存在于业务代码里。
+- 没有给 AI 的操作入口。
+- 没有写入策略，也没有操作来源（actor）审计。
+- 只有协议客户端，没有可复用的协议服务端。
+
+### 2.2 ly-gluesight 的协议 9（第一个要用约定文件表达的真实案例）
+
+权威说明在 `ly-gluesight/docs/integration/plc-communication-protocol.md`，代码在 `ly-gluesight/src-tauri/src/handshake.rs`、`plc_session.rs`。
+
+- 数据区按写入方分开：
+  - PLC 写 DB4：`plcVersion`、`plcHeartbeat`、`inspecting`、`partSeq`、`productCode`、`sn`；
+  - PC 写 DB2：`pcVersion`、`pcHeartbeat`、`pcMode`、`resultSeq`、`resultCode`、`faultCode`、`snEcho`。
+- 到件流程：
+  1. PLC 依次写 `productCode`、`sn`、`partSeq`，最后把 `inspecting` 置 1；
+  2. PC 看到 `inspecting` 上升沿（或 `inspecting` 为 1 时 `partSeq` 变化），**连续两次轮询内容一致**才确认收到；
+  3. PC 不回写"已收到"。
+- 出结果流程：
+  1. `inspecting` 回到 0、且 `partSeq` 没有变化时，PC 才能出结果；
+  2. PC 依次写 `resultCode`、`faultCode`、`snEcho`，**最后写 `resultSeq=partSeq`**；
+  3. 每写一次都调用 `poll_now` 读回确认。
+- 异常处理：
+  - 检测进行中 `partSeq` 变了，记为丢件，不回结果；
+  - 新件到达时如果 `resultSeq` 恰好等于新的 `partSeq`（旧结果撞号），PC 先把 `resultSeq` 写 0；
+  - PC 没准备好时直接跳过这一件，由 PLC 超时后记为未检。
+- 常驻输出：`pcVersion`、`pcMode` 被改动（比如 PLC 重启后）就重写。
+- 地址：由 `s7_phase1_config` 硬编码偏移生成，运行时可以被 `project_config/plc.json` 覆盖。
+- 模拟器：`tools/production-simulator` 里有自己的进程内 S7 服务端，以及扮演 PLC 和机械臂的逻辑。
+
+**结论：** 协议 9 本质上是"带序号的请求/应答"，但有三点差异：
+- 多一个"检测中"的电平信号；
+- 收到请求后不回应答；
+- 需要连续两次读取一致才确认。
+
+约定格式必须能不靠特殊处理就表达出这些差异。
+
+### 2.3 MCP 现状
+
+| 项目 | 实现 | 传输 | 工具组织 | 安全 |
+| --- | --- | --- | --- | --- |
+| ly-gluesight | 用 hyper 手写 JSON-RPC | 无状态 HTTP，`127.0.0.1:47821` | `teach_*` 共 8 个，手写 schema，用 `match` 分派 | 部分工具有 readOnlyHint，写前核对版本（乐观并发）；**没有 PLC 工具，没有审计** |
+| lyFlow | rmcp 3.13 | stdio（宿主内嵌 HTTP 还在规划） | 自建注册表 `tools() -> Vec<Tool>`，schemars 生成 schema，`Effect` 映射成 annotations | 区分只读和写入；确认和审计还在规划 |
+| ly-desktop-template | rmcp 3.13 + axum | Streamable HTTP | 多个 `tool_router` | 限制只能从本机访问 |
+
+另外，gluesight 调用 LyFlow 时用的 `run_id` 是 `{label}-{pid}-{自增}`，**不含工件或 cycle 的关联标识**。
+
+## 3. 总体架构
+
+```
+AI 客户端（Claude Code / Codex）
+ │
+ ├─ MCP：业务软件进程（例如 gluesight）
+ │    ├─ app_* / teach_*   业务工具
+ │    └─ plc_*             ly-plc-tools 提供，使用业务软件里正在运行的那个 PlcEngine
+ │         宿主注入：安全目标、确认对话框、审计、当前 cycle 上下文
+ │
+ ├─ MCP：LyFlow（独立 server，flow 工具）
+ │
+ └─ MCP：工程适配器（独立仓库，.NET / TIA Openness；第 10 节）
+
+开发台架 / CI：
+  ly-plc-mcp（独立程序，stdio）── 自带 PlcEngine ── PLCSIM Advanced / 真机 / ly-plc-sim
+```
+
+两个原则：
+- **PLC 工具放进业务软件的 MCP server。** PLC 状态和业务强绑定，PLC 连接也只能有一条。
+- **代码不并入业务软件。** ly-plc 只提供工具集和策略，由宿主合并；多个业务软件共用这一份实现。
+
+AI 同时连接业务软件和 LyFlow 两个 server，两者靠关联 ID（第 8.4 节）串起来。
+
+## 4. 仓库结构
+
+改成 Cargo workspace。核心库不引入 rmcp、YAML 等依赖。
+
+```
+crates/ly-plc            核心库：现有代码；新增日志 actor 列、交互记录表，后期加 CPU 状态和诊断读取
+crates/ly-plc-contract   接口约定：YAML 解析、静态检查、地址布局、各类生成器、通道模式的状态机
+crates/ly-plc-sim        协议服务端（先做 S7，由 tests/support 正式化）+ 由约定驱动的 PLC 角色 + 故障注入
+crates/ly-plc-scenario   场景描述与执行器（扮演 PLC / 扮演上位机 / 旁观）
+crates/ly-plc-tools      与传输方式无关的工具层 + 安全策略 + 宿主接口；可选 feature rmcp 提供适配
+crates/ly-plc-mcp        独立程序：stdio MCP；附带 gen 子命令，用于生成点位配置和 SCL
+contracts/               约定文件示例，包括 gluesight-v9.yaml
+docs/design/             设计文档
+AGENTS.md                AI 修改本仓库时必须遵守的规则
+```
+
+`AGENTS.md` 先把散在 README 里的关键规则写清楚：
+- 驱动锁必须串行；
+- 遇到链路类错误要立即断开连接；
+- `poll_count` 的含义；
+- 单个点位的区域不拆分；
+- PDU 容量限制。
+
+## 5. 接口约定
+
+### 5.1 三层模型
+
+| 层 | 内容 | 写法 | 变化频率 |
+| --- | --- | --- | --- |
+| 信号 | 变量：类型、**写入方**、枚举含义、单位、范围、地址 | 声明式 | 低 |
+| 通道 | 选一种标准握手模式，绑定到具体信号，配上时序参数 | 声明式 | 低 |
+| 场景 | 业务流程、期望结果、故障注入 | 固定几个动词的声明式步骤；复杂时改写 Rust 测试 | 高 |
+
+一份约定对应一个 PLC 连接上的一组交互。约定本身与品牌无关：地址字段按协议解析，S7 之外的协议以后再扩展。
+
+### 5.2 信号
+
+```yaml
+signals:
+  partSeq:  { type: i32, writer: plc, address: DB4.DBD8, range: 0..=2147483647, none: 0 }
+  resultCode:
+    type: i16
+    writer: pc
+    address: DB2.DBW12
+    enum: { 0: none, 1: ok, 2: local_out_of_tolerance, 11..=14: ng, 90: error }
+  sn:       { type: string, len: 50, writer: plc, address: DB4.DBB16.50 }
+```
+
+- `writer` 只能是 `plc` 或 `pc`，**每个信号有且只有一个写入方**。生成的点位配置中，`writer: plc` 的信号是只读点位。
+- `enum` 的键可以是单个值或闭区间。旁观和日志记录时，值会显示成名字（`resultCode=ng(12)`）。
+- `none` 表示"空"的取值。序号类信号用它区分"没有请求"。
+- 可选字段：`unit`、`description`、`poll: false`（对应现有点位配置的同名字段）。
+
+### 5.3 地址：显式地址与自动布局
+
+两种方式都支持，可以在同一份约定里混用。
+
+- **显式地址**：每个信号写 `address`，用于沿用已有的 PLC 程序（比如协议 9）。
+- **自动布局**：
+
+  ```yaml
+  layout:
+    plc: { db: 4 }
+    pc:  { db: 2 }
+  ```
+
+  按写入方分到不同的 DB，按声明顺序排列，遵守 S7 的对齐规则：
+  - 字和双字从偶数字节开始；
+  - Bool 型按位打包；
+  - STRING 从偶数字节开始，长度为 2 + n。
+
+  "每个 DB 只有一个写入方"本身就是推荐做法，协议 9 也是这么分区的。
+
+**地址冻结：** 自动布局的结果写进同目录下的 `<name>.lock.yaml`，记录每个信号的绝对地址，提交到仓库。之后：
+- 新增的信号只能追加，已有信号的地址保持不变；
+- 删除或改变类型属于不兼容变更，必须提升 `version`；
+- 静态检查会对比 lock 文件，发现地址漂移就报错。
+
+### 5.4 通道模式
+
+一共五种模式，每种在 `ly-plc-contract` 里实现一次状态机，同时支持三个角色：发起方、应答方、旁观者。
+
+#### `request`：带序号的请求/应答（默认）
+
+**最简形式**（新设计推荐的写法）：
+
+```yaml
+inspect:
+  pattern: request
+  initiator: plc
+  seq: reqSeq            # 发起方写：先写参数，最后写 seq
+  request: [recipe, slot]
+  response: [result, score]
+  ack: ackSeq            # 应答方写：先写结果，最后写 ack=seq
+  timeout: 3s            # 从 seq 发布到 ack==seq 的最长时间
+```
+
+**完整参数：**
+
+| 参数 | 含义 | 默认 |
+| --- | --- | --- |
+| `initiator` | `plc` 或 `pc` | 必填 |
+| `seq` | 发起方写的序号信号 | 必填 |
+| `seq_rule` | `{ start: 1, wrap_to: 1, step: any \| increment }`；`any` 表示只看是否变化，不要求递增 | `any` |
+| `request` | 请求字段。必须写在 `seq` 之前（作为静态检查规则；旁观时按时间戳校验） | `[]` |
+| `active` | 可选的"处理中"电平信号，由发起方写，在 `seq` 之后置 1 | 无 |
+| `accept` | 何时算"已收到"：`seq_change`、`active_rise`，或两者任一（`seq_change \| active_rise`） | 有 `active` 时为后者，否则为前者 |
+| `stable_reads` | 连续几次轮询内容一致才确认收到（去抖，属于读取策略） | 1 |
+| `accept_ack` | 可选，应答方回写"已收到"所用的信号 | 无 |
+| `respond_after` | `accept`（收到就可以应答），或 `active_fall`（必须等电平回落） | `accept` |
+| `response` | 应答字段，必须写在 `ack` 之前 | `[]` |
+| `ack` | 应答方写的回显序号信号 | 必填 |
+| `ack_clear` | `none`，或 `on_collision`：新请求到达时 ack 恰好等于新序号，应答方先把 ack 写成 `none` | `none` |
+| `on_seq_change_while_active` | `lost`：处理中序号变化，本次记为丢失，不应答 | `lost` |
+| `verify_writes` | 应答方每次写入后读回确认（对应 `write_point_verified` 或 `poll_now`） | `false` |
+| `timeouts` | `{ response: 应答期限, active_max: 电平保持上限, accept: 确认收到的期限 }` | 只有 `response` 必填 |
+| `decline` | 应答方可以不应答（不就绪时跳过），由发起方超时处理 | `allowed` |
+
+#### `heartbeat`：双方各自维护的心跳计数
+
+```yaml
+heartbeat:
+  pattern: heartbeat
+  plc: { signal: plcHeartbeat, timeout: 3s }
+  pc:  { signal: pcHeartbeat, period: 500ms }   # 由引擎现有的 HeartbeatConfig 负责翻转
+```
+
+#### `version`：接口版本校验
+
+双方各自写一个版本号。连接后校验 `plc == pc == contract.version`，不一致时整个约定进入"未就绪"状态。
+
+#### `hold`：常驻输出
+
+由一方持续保持某个值。发现被改动（比如 PLC 重启后被清零）就重写，并对重写日志限频。协议 9 中的 `pcVersion`、`pcMode` 属于这种。
+
+#### `state`：枚举状态字
+
+带合法的状态转换表 `transitions: { idle: [running], running: [idle, fault], fault: [idle] }`。旁观时出现非法转换会被标记出来。
+
+### 5.5 约束表达式
+
+用于跨字段的校验和写入前置条件，只支持很小的一套语法：
+- 比较：`== != < <= > >=`；
+- 逻辑：`&& || !`；
+- 取值：信号名、枚举名、数字或字符串字面量。
+
+不支持函数、变量赋值和循环。
+
+```yaml
+constraints:
+  - "resultCode == error || faultCode == 0"
+```
+
+用在三个地方：旁观时逐条校验、扮演角色时拒绝发出违规写入、安全策略的前置条件（第 9 节）。
+
+### 5.6 静态检查
+
+- 每个信号只有一个写入方；通道的读写方向与信号的 `writer` 一致。
+- `request` 和 `response` 字段由正确的一方写；`seq`、`ack`、`active` 不能同时被别的通道占用。
+- 不允许脉冲信号：轮询方要靠它判断事件的信号，必须是电平或序号。
+- 地址不重叠；单个信号不超过 PDU 容量限制（复用 `PlcConfig::validate`）。
+- 和 lock 文件一致；不兼容的变更必须提升 `version`。
+- 约束表达式里引用的信号和枚举名都存在。
+
+### 5.7 生成的产物
+
+| 产物 | 用途 |
+| --- | --- |
+| 点位配置 JSON（`PlcConfig`） | 上位机直接加载。协议 9 要求生成结果与 `s7_phase1_config` 完全相同，作为对照测试 |
+| SCL 源码：每个写入方一个 UDT，加上 DB 声明 | 通过 Openness 导入 TIA 工程（第 10 节） |
+| SCL 握手 FB 模板（可选） | 应答方或发起方的标准实现，PLC 工程师在此基础上补业务逻辑 |
+| 通道运行时 API | 业务软件直接调用，例如 `channel("part").serve(\|req\| ...)`，不用再手写握手 |
+| 人能读的接口表（Markdown） | 与 PLC 工程师评审，替代现在手写的协议说明 |
+
+### 5.8 示例：gluesight 协议 9
+
+```yaml
+interface: gluesight
+version: 9
+connection: { protocol: s7, byteOrder: ABCD }
+
+signals:
+  # PLC 写，DB4
+  plcVersion:   { type: i16, writer: plc, address: DB4.DBW0 }
+  plcHeartbeat: { type: i16, writer: plc, address: DB4.DBW2 }
+  inspecting:   { type: bool, writer: plc, address: DB4.DBX4.0 }
+  partSeq:      { type: i32, writer: plc, address: DB4.DBD8, none: 0 }
+  productCode:  { type: i16, writer: plc, address: DB4.DBW12 }
+  sn:           { type: string, len: 50, writer: plc, address: DB4.DBB16.50 }
+  # PC 写，DB2
+  pcVersion:    { type: i16, writer: pc, address: DB2.DBW0 }
+  pcHeartbeat:  { type: i16, writer: pc, address: DB2.DBW2 }
+  pcMode:       { type: i16, writer: pc, address: DB2.DBW6, enum: { 0: normal, 1: maintenance } }
+  resultSeq:    { type: i32, writer: pc, address: DB2.DBD8, none: 0 }
+  resultCode:
+    type: i16
+    writer: pc
+    address: DB2.DBW12
+    enum: { 0: none, 1: ok, 2: local_out_of_tolerance, 11..=14: ng, 90: error }
+  faultCode:    { type: i16, writer: pc, address: DB2.DBW14, range: 0..=100 }
+  snEcho:       { type: string, len: 50, writer: pc, address: DB2.DBB16.50 }
+
+channels:
+  version:
+    pattern: version
+    plc: plcVersion
+    pc: pcVersion
+  heartbeat:
+    pattern: heartbeat
+    plc: { signal: plcHeartbeat, timeout: 3s }
+    pc:  { signal: pcHeartbeat, period: 500ms }
+  mode:
+    pattern: hold
+    signals: [pcVersion, pcMode]
+  part:
+    pattern: request
+    initiator: plc
+    seq: partSeq
+    seq_rule: { start: 1, wrap_to: 1, step: any }
+    request: [productCode, sn]
+    active: inspecting
+    accept: seq_change | active_rise
+    stable_reads: 2
+    respond_after: active_fall
+    response: [resultCode, faultCode, snEcho]
+    ack: resultSeq
+    ack_clear: on_collision
+    on_seq_change_while_active: lost
+    verify_writes: true
+    decline: allowed
+    timeouts:
+      active_max: 20min
+      response: ~        # 待确认：PLC 程序中的 resultTimeoutMs
+
+constraints:
+  - "resultCode == error || faultCode == 0"
+```
+
+**用约定的视角看协议 9 暴露出的问题。** 这些不是要立刻修改的地方，而是将来出协议 10 时的输入：
+- 没有 `accept_ack`：PLC 无法区分"PC 跳过了这一件"和"PC 处理得慢"，只能等超时。
+- `ack_clear` 是 PC 单方面清零，PLC 不确认。
+- 机械臂与 PLC 之间的 PartArrived、PartDone 脉冲和 Line0 门控不属于 PC–PLC 约定的范围。约定可以用 `external:` 段记录它们作为文档，但不生成点位，也不参与校验。
+
+## 6. 三种运行方式
+
+同一份约定，三种执行方式：
+
+| 方式 | 执行方扮演 | 对面 | 典型用途 |
+| --- | --- | --- | --- |
+| 扮演 PLC | `ly-plc-sim` 起 S7 服务端，按约定扮演 PLC | 真实业务软件，只需要改 IP 和端口 | 没有 PLC 时验证上位机；故障注入 |
+| 扮演上位机 | `PlcEngine` 加上通道的发起方或应答方状态机 | PLCSIM Advanced 或真机 | 验证 PLC 程序；下载程序后验收 |
+| 旁观 | 不写入，只读 | 真实双方 | 现场运行时对照约定，指出是哪一步出错 |
+
+**交互记录：** 引擎在旁观或参与时，把每次 `request` 交互单独记成一条记录，写入日志库新增的 `transactions` 表：
+- 通道、序号、连接轮次；
+- 各阶段时间戳：发布、确认收到、电平回落、开始应答、ack；
+- 结果：完成 / 超时 / 丢失 / 被跳过 / 违反约束；
+- 请求和应答字段的值；
+- 关联 ID。
+
+排查问题时直接给出结论，例如：`part#1234：等待 resultSeq==1234 超时，resultSeq 停在 1233；inspecting 回落后 3.2s 内 PC 没有写入`。
+
+**ly-plc-sim** 合并 `tests/support` 的 S7 服务端和 gluesight production-simulator 里服务端部分的能力：
+- 记录读写请求；
+- 拒绝 COTP 连接、只收不回、主动断开、写入后改回原值；
+- 心跳停止、版本号错误。
+
+gluesight 的模拟器以后只保留相机图像流和机械臂节拍，PLC 部分改用 ly-plc-sim。
+
+## 7. 场景
+
+```yaml
+scenario: part_lost_then_ok
+contract: gluesight-v9.yaml
+play: plc
+steps:
+  - wait: ready                       # version 与 heartbeat 通道就绪
+  - call: part { productCode: 3, sn: "SN0001" }
+    active_for: 4s
+    change_seq_while_active: true     # 故障注入：处理中改序号
+    expect: lost
+  - call: part { productCode: 3, sn: "SN0002" }
+    active_for: 4s
+    expect: { resultCode: ok, faultCode: 0, snEcho: "SN0002" }
+    within: 5s
+  - fault: drop_link
+  - wait: ready
+    within: 10s
+```
+
+- 动词只有五个：`wait`、`call`、`set`、`expect`、`fault`。`call` 按扮演的角色执行对应通道的发起方逻辑。
+- 涉及相机、算法等 PLC 之外的条件（比如结果必须是 OK 就需要有合格的图像）时，由宿主提供钩子。gluesight 可以把自己的模拟器接进来。ly-plc 只负责 PLC 这一侧。
+- 逻辑一旦复杂（循环、按条件分支），就改写成 Rust 集成测试，调用同一套 API。不自己维护一门通用脚本语言。
+
+## 8. MCP 工具层
+
+### 8.1 与传输方式无关的接口
+
+gluesight 用手写的 JSON-RPC，lyFlow 用 rmcp，所以工具层不能绑定任何一种 MCP 实现。
+
+```rust
+pub struct ToolSpec { pub name: &'static str, pub description: &'static str, pub input_schema: Value, pub effect: Effect }
+pub enum Effect { ReadOnly, Writes { destructive: bool, idempotent: bool } }
+
+#[async_trait]
+pub trait PlcHost: Send + Sync {
+    fn engine(&self) -> Arc<PlcEngine>;
+    fn contract(&self) -> Option<Arc<Contract>>;
+    fn target(&self) -> Target;                          // Sim | Bench | Live
+    fn correlation(&self) -> Option<Correlation>;        // 宿主当前的 cycle 上下文
+    async fn confirm(&self, action: &WriteAction) -> bool; // 由人在 AI 之外确认，例如弹窗
+    fn audit(&self, record: AuditRecord);
+}
+
+pub struct PlcTools<H: PlcHost> { /* host、policy */ }
+impl<H: PlcHost> PlcTools<H> {
+    pub fn specs(&self) -> Vec<ToolSpec>;
+    pub async fn call(&self, name: &str, args: Value, actor: Actor) -> ToolOutcome;
+}
+```
+
+- `Effect` 沿用 lyFlow 的模型，映射成 MCP annotations（readOnlyHint、destructiveHint、idempotentHint）。
+- 参数结构统一使用 `deny_unknown_fields`，schema 由 schemars 生成。
+- 返回值是 JSON 文本，同时附带同一份 structuredContent。业务失败用 `isError: true` 加 `{error, kind, ...}` 表示，其中 `kind` 直接来自 `PlcError` 的分类；只有参数错误才返回协议级错误。
+
+### 8.2 工具清单（控制在 10 个左右）
+
+| 工具 | 作用 | Effect |
+| --- | --- | --- |
+| `plc_status` | 连接状态、重拨统计、约定是否就绪（版本、心跳）、各通道当前状态 | 只读 |
+| `plc_contract` | 约定摘要：信号、枚举、通道、约束 | 只读 |
+| `plc_read` | 读信号或点位：可以读缓存，也可以 `now` 读最新值；枚举值同时给出名字 | 只读 |
+| `plc_trace` | 按时间窗口，或按 `通道#序号`，返回紧凑格式的时间线（值变化 + 阶段时间戳） | 只读 |
+| `plc_transactions` | 最近的交互记录及结果，可以按结果筛选，例如只看超时 | 只读 |
+| `plc_logs` | 日志库查询（复用 `LogQuery`） | 只读 |
+| `plc_write` | 写约定之外的点位，或写不受通道管理的信号；受策略限制 | 写 |
+| `plc_call` | 以某个角色发起一次通道交互；只在 Sim 和 Bench 目标上开放 | 写 |
+| `plc_scenario_run` | 以指定方式运行场景，返回逐步结果 | 写 |
+
+**收窄范围：**
+- 被通道管理的信号（`seq`、`ack`、`active`、应答字段）不允许用 `plc_write` 直接写。gluesight 现在已经禁止手动写握手点位（`plc.rs:235`），这里在工具层保持同样的规则。
+- 工具名统一加 `plc_` 前缀，与宿主的 `teach_` 等工具并列。
+
+### 8.3 嵌入方式
+
+- **rmcp 宿主**（ly-desktop-template、marksight，以及将来的 gluesight）：开启 `ly-plc-tools` 的 `rmcp` feature，把 `ToolSpec` 转成 rmcp 的 `Tool`，宿主在 `call_tool` 里把 `plc_` 前缀的调用分派给 `PlcTools::call`。
+- **gluesight**：已确定逐步统一到 rmcp，之后走 rmcp 宿主这条路径。迁移完成前，可以先在现有的手写 server 里接入：`tools/list` 追加 `specs()`，`match name` 加一个 `plc_` 前缀的分支。这只是过渡做法，不需要为它单独设计。
+- **独立程序** `ly-plc-mcp`：通过 stdio 运行，自己创建 `PlcEngine`，`Target` 由命令行参数指定，**默认 `Live` 且只读**。
+
+### 8.4 关联 ID
+
+- 交互 ID：`{通道}#{序号}`，例如 `part#1234`。序号会回绕、会随 PLC 重启重置，所以日志库里由（通道、序号、开始时间）唯一确定一条交互。
+- 宿主把交互 ID 和自己的 `cycle_id` 关联起来，通过 `PlcHost::correlation()` 提供，写进日志的 `context` 列。
+- **需要在 gluesight 侧配合修改：** 调用 LyFlow 时，`run_id` 或 label 要带上 `cycle_id`。现在是 `{label}-{pid}-{自增}`，无法反查是哪个工件。改完之后，AI 可以用一个 `cycle_id` 同时在两个 MCP server 上查到 PLC 时间线、业务日志和算法运行记录。
+
+## 9. 安全
+
+原则：**限制在库里执行，不依赖提示词，也不只依赖 AI 客户端的确认。**
+
+| 目标 | 只读工具 | `plc_call` / 场景 | `plc_write`（不受通道管理的信号） | `plc_write`（受通道管理的信号） |
+| --- | --- | --- | --- | --- |
+| Sim（ly-plc-sim） | 允许 | 允许 | 允许 | 允许（用于故障注入） |
+| Bench（PLCSIM 或台架真机） | 允许 | 经人确认后允许 | 经人确认后允许 | 禁止 |
+| Live（现场运行中的设备） | 允许 | 禁止 | 白名单 + 经人确认 | 禁止 |
+
+- `Target` 由宿主声明（宿主知道自己连的是模拟器还是现场），不能由 AI 传参指定。
+- 白名单写在约定或宿主配置里，可以限定：值的范围和枚举、写入频率、前置条件。前置条件用约束表达式，例如 `pcMode == maintenance`。
+- 所有写入都支持 `dry_run`：只返回会写哪些地址、写什么值、是否满足策略，不实际发送。
+- 审计：日志库新增 `actor` 列，取值为 `app`、`user`、`agent:<客户端名>`；MCP 发起的写入还要记录工具名和参数。旧日志库打开时自动补列，做法和之前补 `context` 列相同。
+
+## 10. 程序下载（目标 2）
+
+- **独立仓库实现工程适配器**（C#，基于 TIA Openness），同样以 MCP server 的形式提供给 AI，至少包括：
+  - 导入 SCL 源码；
+  - 编译并返回诊断信息；
+  - 下载前自动备份（上传当前程序或导出工程归档）；
+  - 下载；
+  - 对比在线和离线程序；
+  - CPU 切换 RUN/STOP。
+  - Openness 的版本、授权要求，以及下载功能具体用哪个接口，需要实测确认。
+- **本仓库负责的部分：**
+  - 从约定生成 SCL 源码（第 5.7 节），作为 PLC 侧的输入；
+  - `ly-plc` 补充读取 CPU 状态和诊断缓冲区（S7 通过 SZL 读取），下载后用来判断 CPU 是否进入 RUN、有没有报错；
+  - 下载完成后，自动以"扮演上位机"的方式运行验收场景。
+- **安全：** 下载会让 CPU 停机，风险远高于写一个点位。
+  - 每次下载都必须由人在 AI 之外确认，不允许配置成自动执行；
+  - 确认前必须完成备份；
+  - 确认设备处于安全状态，可以用约束表达式检查信号；
+  - 验收失败时提示回滚到备份的程序。
+  - 这些限制在工程适配器里执行。
+
+## 11. 分期与验收
+
+| 阶段 | 内容 | 验收标准 |
+| --- | --- | --- |
+| P0 | workspace 改造；`AGENTS.md`；日志库加 `actor` 列 | 现有测试全部通过，对外 API 不变 |
+| P1 | `ly-plc-contract`：解析、静态检查、显式地址、点位配置生成器；写出 `contracts/gluesight-v9.yaml` | 生成的配置与 gluesight `s7_phase1_config` 完全一致 |
+| P2 | 通道状态机的旁观角色 + `transactions` 表；`ly-plc-tools` 的只读工具；嵌入 gluesight | AI 在 gluesight 里能查状态、看时间线、按 `part#n` 定位问题 |
+| P3 | `ly-plc-sim`；发起方和应答方状态机；场景执行器；写类工具与安全策略 | 用场景扮演 PLC 测试 gluesight，覆盖丢件、撞号、断线、心跳停止 |
+| P4 | 自动布局与 lock 文件；SCL 生成；读取 CPU 状态和诊断；与工程适配器联调 | 从约定出发，在 PLCSIM Advanced 上完成导入 → 编译 → 下载 → 验收场景全部通过 |
+| P5（可选） | gluesight 改用通道运行时 API 替换 `handshake.rs` 里的握手逻辑 | 行为与协议 9 一致，现有测试通过 |
+
+## 12. 待定问题
+
+1. 协议 9 中 PLC 侧的应答超时（`resultTimeoutMs`）具体是多少，需要和 PLC 程序核对。
+2. ~~gluesight 的 MCP 是否迁移到 rmcp~~：已确定逐步统一到 rmcp（第 8.3 节）。
+3. 是否把 `accept_ack` 纳入协议 10，解决"跳过"和"处理慢"无法区分的问题。
+4. 约束表达式是否够用，还是需要引入现成的表达式库（比如 `evalexpr`），而不是自己写。
+5. 关联 ID 的格式，以及 LyFlow 侧怎么记录宿主传来的 `cycle_id`：用 label 还是单独的 metadata 字段。
+6. 本机 TIA Portal 和 Openness 的版本与授权情况；PLCSIM Advanced 是否可用。

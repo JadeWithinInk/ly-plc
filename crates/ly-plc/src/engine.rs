@@ -11,7 +11,7 @@ use tokio::time::sleep;
 
 use crate::error::PlcError;
 use crate::event::{EdgeEvent, EventSink, PlcEvent};
-use crate::logbook::{now_ms, Category, Level, LogEntry, Logbook};
+use crate::logbook::{now_ms, Actor, Category, Level, LogEntry, Logbook};
 use crate::model::{Access, DataType, EdgeMode, PlcConfig, PlcPoint, WordOrder};
 use crate::plan;
 use crate::protocol::{
@@ -380,7 +380,12 @@ impl Shared {
     }
 
     /// 写一个点位并记日志，成功时返回实际写下的编码值。
-    async fn write_point(&self, cp: &CompiledPoint, value: &Value) -> Result<WriteValue, PlcError> {
+    async fn write_point(
+        &self,
+        cp: &CompiledPoint,
+        value: &Value,
+        actor: Option<&Actor>,
+    ) -> Result<WriteValue, PlcError> {
         let result = self.write_encoded(cp, value).await;
         let shown = match value {
             Value::String(s) => s.clone(),
@@ -400,11 +405,13 @@ impl Shared {
                 format!("写入 {shown} 失败：{e}"),
             ),
         };
-        self.log(
-            entry
-                .point(&cp.point.id, &cp.point.name)
-                .values(old, Some(shown)),
-        );
+        let mut entry = entry
+            .point(&cp.point.id, &cp.point.name)
+            .values(old, Some(shown));
+        if let Some(actor) = actor {
+            entry = entry.actor(actor);
+        }
+        self.log(entry);
         result
     }
 
@@ -804,9 +811,27 @@ impl PlcEngine {
     ///
     /// 链路类错误（[`PlcError::is_link`]）会关掉当前连接，由轮询任务按掉线处理并重连。
     pub async fn write_point(&self, id: &str, value: &Value) -> Result<(), PlcError> {
+        self.write_point_by(id, value, None).await
+    }
+
+    /// 以指定操作来源发起写入：经它写入的日志带 `actor`，可按 [`LogQuery::actor`](crate::LogQuery::actor) 查询。
+    /// 直接调用 [`write_point`](Self::write_point) 等方法写入的日志不带 `actor`。
+    pub fn with_actor(&self, actor: Actor) -> ActorScope<'_> {
+        ActorScope {
+            engine: self,
+            actor,
+        }
+    }
+
+    async fn write_point_by(
+        &self,
+        id: &str,
+        value: &Value,
+        actor: Option<&Actor>,
+    ) -> Result<(), PlcError> {
         let c = self.shared.compiled.read().unwrap().clone();
         let cp = c.find(id)?;
-        self.shared.write_point(cp, value).await.map(|_| ())
+        self.shared.write_point(cp, value, actor).await.map(|_| ())
     }
 
     /// 设置日志关联点位：此后每条日志（值变化、边沿、写入、连接等）的 `context` 都附带该点位当前值，
@@ -855,6 +880,16 @@ impl PlcEngine {
         value: &Value,
         options: VerifyOptions,
     ) -> Result<VerifiedWrite, VerifyError> {
+        self.write_point_verified_by(id, value, options, None).await
+    }
+
+    async fn write_point_verified_by(
+        &self,
+        id: &str,
+        value: &Value,
+        options: VerifyOptions,
+        actor: Option<&Actor>,
+    ) -> Result<VerifiedWrite, VerifyError> {
         let mut report = VerifiedWrite::default();
         let c = self.shared.compiled.read().unwrap().clone();
         let fail = |error: PlcError, report: &VerifiedWrite| VerifyError {
@@ -868,7 +903,7 @@ impl PlcEngine {
             report.attempts = attempt;
             let written = self
                 .shared
-                .write_point(cp, value)
+                .write_point(cp, value, actor)
                 .await
                 .map_err(|e| fail(e, &report))?;
             report.written = true;
@@ -889,23 +924,57 @@ impl PlcEngine {
                 return Ok(report);
             }
             let shown = |v: &Option<PlcValue>| v.as_ref().map(|v| v.display()).unwrap_or_default();
-            self.shared.log(
-                LogEntry::new(
-                    Level::Warn,
-                    Category::Write,
-                    format!(
-                        "读回 {} 与写入 {} 不一致（第 {attempt}/{attempts} 次）",
-                        shown(&report.readback),
-                        shown(&expected)
-                    ),
-                )
-                .point(&cp.point.id, &cp.point.name),
-            );
+            let mut entry = LogEntry::new(
+                Level::Warn,
+                Category::Write,
+                format!(
+                    "读回 {} 与写入 {} 不一致（第 {attempt}/{attempts} 次）",
+                    shown(&report.readback),
+                    shown(&expected)
+                ),
+            )
+            .point(&cp.point.id, &cp.point.name);
+            if let Some(actor) = actor {
+                entry = entry.actor(actor);
+            }
+            self.shared.log(entry);
         }
         let error = PlcError::Mismatch(format!(
             "点位「{}」写后读回不一致，已尝试 {attempts} 次",
             cp.point.name
         ));
         Err(fail(error, &report))
+    }
+}
+
+/// 带操作来源的引擎视图，由 [`PlcEngine::with_actor`] 得到。方法语义与 [`PlcEngine`] 上的同名方法相同，
+/// 只是写入日志带上 `actor`。
+pub struct ActorScope<'a> {
+    engine: &'a PlcEngine,
+    actor: Actor,
+}
+
+impl ActorScope<'_> {
+    pub fn actor(&self) -> &Actor {
+        &self.actor
+    }
+
+    /// 同 [`PlcEngine::write_point`]。
+    pub async fn write_point(&self, id: &str, value: &Value) -> Result<(), PlcError> {
+        self.engine
+            .write_point_by(id, value, Some(&self.actor))
+            .await
+    }
+
+    /// 同 [`PlcEngine::write_point_verified`]。
+    pub async fn write_point_verified(
+        &self,
+        id: &str,
+        value: &Value,
+        options: VerifyOptions,
+    ) -> Result<VerifiedWrite, VerifyError> {
+        self.engine
+            .write_point_verified_by(id, value, options, Some(&self.actor))
+            .await
     }
 }

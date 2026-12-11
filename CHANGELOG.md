@@ -1,5 +1,20 @@
 # 变更记录
 
+## 0.5.0
+
+### 新增
+
+- `PlcEngine::with_actor(Actor)` 返回 `ActorScope`，提供 `write_point` / `write_point_verified`，经它写入的日志（含读回不一致的警告）带操作来源 `actor`：`app`、`user`、`agent:<客户端>`。直接调用 `PlcEngine` 上的方法不带。
+- `LogQuery.actor` 按操作来源精确查询，`agent` 匹配全部 AI 客户端。
+
+### 破坏性变更
+
+- `LogEntry` 新增 `actor` 字段、`LogQuery` 新增 `actor` 字段：完整的结构体字面量需要补字段。日志库表 `plc_log` 新增 `actor` 列，打开旧库时自动补列，旧记录为空。
+
+### 其他
+
+- 仓库改为 Cargo workspace，库移到 `crates/ly-plc`。以 git 依赖引用的写法不变。
+
 ## 0.4.0
 
 ### 新增

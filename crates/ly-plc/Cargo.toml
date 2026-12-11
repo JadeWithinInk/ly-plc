@@ -1,0 +1,18 @@
+[package]
+name = "ly-plc"
+version = "0.5.0"
+description = "通用 PLC 通讯库：Modbus TCP / Siemens S7 / Mitsubishi MC，含轮询引擎与 SQLite 日志"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-modbus.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }

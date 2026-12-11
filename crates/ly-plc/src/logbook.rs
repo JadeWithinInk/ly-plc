@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -57,6 +58,27 @@ impl Category {
     }
 }
 
+/// 操作来源，记在日志的 `actor` 列，写成 `app`、`user`、`agent:<客户端>`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Actor {
+    /// 上位机程序自身的逻辑。
+    App,
+    /// 操作员在界面上的操作。
+    User,
+    /// AI 客户端，带客户端名，如 `Actor::Agent("claude-code".into())`。
+    Agent(String),
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Actor::App => f.write_str("app"),
+            Actor::User => f.write_str("user"),
+            Actor::Agent(client) => write!(f, "agent:{client}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
@@ -72,6 +94,8 @@ pub struct LogEntry {
     /// 关联上下文：设置了日志关联点位（[`PlcEngine::set_log_context`](crate::PlcEngine::set_log_context)）时为
     /// 记录这条日志时该点位的值，形如 `requestSeq=12`。
     pub context: Option<String>,
+    /// 操作来源（[`Actor`] 的文本形式）。经 [`PlcEngine::with_actor`](crate::PlcEngine::with_actor) 发起的写入才有。
+    pub actor: Option<String>,
 }
 
 impl LogEntry {
@@ -87,6 +111,7 @@ impl LogEntry {
             old_value: None,
             new_value: None,
             context: None,
+            actor: None,
         }
     }
 
@@ -101,6 +126,11 @@ impl LogEntry {
         self.new_value = new;
         self
     }
+
+    pub fn actor(mut self, actor: &Actor) -> Self {
+        self.actor = Some(actor.to_string());
+        self
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,6 +143,8 @@ pub struct LogQuery {
     pub point_id: Option<String>,
     /// 按关联上下文精确匹配，如 `requestSeq=12`。
     pub context: Option<String>,
+    /// 按操作来源精确匹配，如 `agent:claude-code`；`agent` 匹配全部 AI 客户端。
+    pub actor: Option<String>,
     pub keyword: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -147,25 +179,31 @@ CREATE TABLE IF NOT EXISTS plc_log (
     message TEXT NOT NULL,
     old_value TEXT,
     new_value TEXT,
-    context TEXT
+    context TEXT,
+    actor TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_plc_log_ts ON plc_log(ts);
 CREATE INDEX IF NOT EXISTS idx_plc_log_point ON plc_log(point_id, ts);
 ";
 
-/// 0.3 及以前建的库没有 context 列：补上空列，旧记录的上下文为空。
-fn add_context_column(conn: &Connection) -> rusqlite::Result<()> {
-    let present = conn
-        .prepare("SELECT 1 FROM pragma_table_info('plc_log') WHERE name = 'context'")?
-        .exists([])?;
-    if !present {
-        conn.execute_batch("ALTER TABLE plc_log ADD COLUMN context TEXT;")?;
+/// 旧库缺列时补上空列（0.3 及以前没有 context，0.4 及以前没有 actor），旧记录为空。
+fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for column in ["context", "actor"] {
+        let present = conn
+            .prepare("SELECT 1 FROM pragma_table_info('plc_log') WHERE name = ?1")?
+            .exists([column])?;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE plc_log ADD COLUMN {column} TEXT;"))?;
+        }
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_plc_log_context ON plc_log(context, ts);")
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_plc_log_context ON plc_log(context, ts);
+         CREATE INDEX IF NOT EXISTS idx_plc_log_actor ON plc_log(actor, ts);",
+    )
 }
 
 const COLUMNS: &str =
-    "id, ts, level, category, point_id, point_name, message, old_value, new_value, context";
+    "id, ts, level, category, point_id, point_name, message, old_value, new_value, context, actor";
 
 fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -187,6 +225,7 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<LogEntry> {
         old_value: row.get(7)?,
         new_value: row.get(8)?,
         context: row.get(9)?,
+        actor: row.get(10)?,
     })
 }
 
@@ -198,7 +237,7 @@ impl Logbook {
         let writer = open_conn(path).map_err(|e| format!("打开日志库失败: {e}"))?;
         writer
             .execute_batch(SCHEMA)
-            .and_then(|_| add_context_column(&writer))
+            .and_then(|_| add_missing_columns(&writer))
             .map_err(|e| format!("初始化日志库失败: {e}"))?;
         let reader = open_conn(path).map_err(|e| format!("打开日志库失败: {e}"))?;
         let retention = Arc::new(AtomicU32::new(retention_days));
@@ -247,6 +286,14 @@ impl Logbook {
         if let Some(c) = q.context.as_ref().filter(|s| !s.is_empty()) {
             clauses.push("context = ?".into());
             args.push(SqlValue::Text(c.clone()));
+        }
+        match q.actor.as_deref().filter(|s| !s.is_empty()) {
+            Some("agent") => clauses.push("actor LIKE 'agent:%'".into()),
+            Some(a) => {
+                clauses.push("actor = ?".into());
+                args.push(SqlValue::Text(a.into()));
+            }
+            None => {}
         }
         if let Some(k) = q
             .keyword
@@ -339,7 +386,7 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> rusqlite::Resu
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO plc_log (ts, level, category, point_id, point_name, message, old_value, new_value, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO plc_log (ts, level, category, point_id, point_name, message, old_value, new_value, context, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         for e in batch.iter_mut() {
             stmt.execute(params![
@@ -351,7 +398,8 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> rusqlite::Resu
                 e.message,
                 e.old_value,
                 e.new_value,
-                e.context
+                e.context,
+                e.actor
             ])?;
             e.id = tx.last_insert_rowid();
         }

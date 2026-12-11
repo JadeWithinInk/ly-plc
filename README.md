@@ -98,9 +98,29 @@ engine.set_log_context(Some(LogContext { point_id: "p_requestSeq".into(), label:
 
 设置后每条日志（值变化、边沿、写入、连接等）的 `context` 都带上该点位当前值，写成 `requestSeq=12`；值变化日志取同一轮轮询读到的值，与关联点位同一轮变化的信号也归到新值下。该点位读失败、不参与轮询或未连接（含 `apply_config` 换连接后还没读到新 PLC）时不附带。按 `LogQuery { context: Some("requestSeq=12".into()), .. }` 精确查询，关键字搜索也匹配上下文。0.3 及以前建的日志库在打开时补上 `context` 列，旧记录为空。
 
+### 操作来源
+
+```rust
+let agent = engine.with_actor(Actor::Agent("claude-code".into()));
+agent.write_point("result", &json!(1)).await?;
+agent.write_point_verified("result", &json!(2), VerifyOptions::default()).await?;
+```
+
+`with_actor` 返回带操作来源的视图，经它写入的日志（含写后读回不一致的警告）带 `actor` 列：`app`、`user`、`agent:<客户端>`。直接调用 `engine.write_point` 等方法的日志不带。按 `LogQuery { actor: Some("agent:claude-code".into()), .. }` 精确查询，`Some("agent".into())` 匹配全部 AI 客户端。0.4 及以前建的日志库在打开时补上 `actor` 列，旧记录为空。
+
 ### 重拨统计
 
 `PlcStatus` 里：`dials`（`connect()` 以来的拨号总数）、`outage_dials`（本次掉线以来的拨号次数，含成功的那次；链路再次中断时清零，所以恢复后读到的就是这次恢复用了几次）、`last_dial_error`（最近一次拨号失败的原因，连接成功后保留）、`last_error`（最近一次进入 `Error` 状态的原因）。`connect()` 时全部清零。
+
+## 仓库结构
+
+Cargo workspace：`crates/ly-plc` 是通讯库本身，后续的接口约定、模拟服务端、MCP 工具层等按 [设计文档](docs/design/ai-assisted-plc.md) 逐个加为 `crates/` 下的独立 crate。`tools/` 是各协议的 Python 测试服务端与 probe 配置。修改本仓库前先读 [AGENTS.md](AGENTS.md)。
+
+外部工程以 git 依赖引用时写法不变（cargo 按包名在仓库里查找）：
+
+```toml
+ly-plc = { git = "https://github.com/JadeWithinInk/ly-plc.git", rev = "..." }
+```
 
 ## 调试工具
 
