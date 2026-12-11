@@ -1,0 +1,15 @@
+[package]
+name = "ly-plc-contract"
+version = "0.1.0"
+description = "PC–PLC 接口约定：YAML 解析、静态检查、点位配置生成"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ly-plc.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

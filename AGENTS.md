@@ -18,6 +18,13 @@
 6. **错误分类**：新的失败情况归入现有的 `PlcError` 变体，`is_link()` 只对确实需要重连的情况为真。调用方（包括 MCP 工具层）按 kind 判断，不解析错误文本。
 7. **日志关联上下文与操作来源**：`context` 取同一轮轮询的读数；换连接、断开、关联点位读失败时清空，任何操作遇到链路类错误时在断开连接的同时清空（不等轮询任务处理掉线）。`actor` 只来自 `PlcEngine::with_actor`，不要给未标注的写入填默认值。
 
+## 接口约定（`crates/ly-plc-contract`）
+
+- 约定的键名与 ly-plc 的 JSON 配置一致，用 camelCase；结构体都带 `deny_unknown_fields`，写错键名在解析时报错。
+- 语义问题放进 `Contract::check` 的报告（错误 / 警告，带 `signals.x` / `channels.y.z` 位置），不要在解析阶段报。
+- `contracts/gluesight-v9.yaml` 的生成结果必须与 gluesight `s7_phase1_config` 一致（`tests/gluesight_v9.rs`）；改生成逻辑或该文件时保持这个测试通过，gluesight 那边改了协议要同步期望值。
+- 设计文档第 5 节是约定格式的说明，改格式时同步。
+
 ## 日志库
 
 - 表结构只加列，不改、不删列。新列在 `Logbook::open` 时对旧库补齐（`init_schema`，在 IMMEDIATE 写事务里查列和补列，避免多个进程同时打开时重复补列），并在 `tests/engine_s7.rs` 的旧库测试里加上该版本的建表语句。

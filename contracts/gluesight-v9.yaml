@@ -1,0 +1,82 @@
+# gluesight 生产通讯协议 9（S7-1200）。
+# 权威说明：ly-gluesight docs/integration/plc-communication-protocol.md；
+# 生成的点位配置须与 ly-gluesight src-tauri/src/inspection.rs 的 s7_phase1_config(4, 2) 一致。
+interface: gluesight
+version: 9
+description: PLC 到件后发布件序号，PC 在检测结束后回写结果并回显件序号；PC 不回写受理。
+
+connection:
+  protocol: s7
+  host: 192.168.2.10
+  port: 102
+  pollIntervalMs: 50
+  s7: { rack: 0, slot: 1, pduSize: 480 }
+
+layout:
+  plc: { db: 4 }
+  pc: { db: 2 }
+
+points:
+  id: "p_{signal}"
+
+signals:
+  # PLC 写，DB4
+  plcVersion:   { type: i16, writer: plc, offset: DBW0, label: PLC 协议版本 }
+  plcHeartbeat: { type: i16, writer: plc, offset: DBW2, label: PLC 心跳 }
+  inspecting:   { type: bool, writer: plc, offset: DBX4.0, label: 在检 }
+  partSeq:      { type: i32, writer: plc, offset: DBD8, none: 0, label: 件序号 }
+  productCode:  { type: i16, writer: plc, offset: DBW12, label: 型号 }
+  sn:           { type: string, len: 50, writer: plc, offset: DBB16.50, label: 工件 SN }
+  # PC 写，DB2
+  pcVersion:    { type: i16, writer: pc, offset: DBW0, label: 上位机协议版本 }
+  pcHeartbeat:  { type: i16, writer: pc, offset: DBW2, label: 上位机心跳 }
+  pcMode:
+    type: i16
+    writer: pc
+    offset: DBW6
+    label: 上位机模式
+    enum: { 0: normal, 1: maintenance }
+  resultSeq:    { type: i32, writer: pc, offset: DBD8, none: 0, label: 结果件序号 }
+  resultCode:
+    type: i16
+    writer: pc
+    offset: DBW12
+    label: 结果码
+    enum: { 0: none, 1: ok, 2: localOutOfTolerance, 11..=14: ng, 90: error }
+  faultCode:    { type: i16, writer: pc, offset: DBW14, range: 0..=100, label: 异常码 }
+  snEcho:       { type: string, len: 50, writer: pc, offset: DBB16.50, label: 结果工件 SN }
+
+channels:
+  version:
+    pattern: version
+    plc: plcVersion
+    pc: pcVersion
+  heartbeat:
+    pattern: heartbeat
+    plc: { signal: plcHeartbeat, timeout: 3s }
+    pc: { signal: pcHeartbeat, period: 500ms }
+  mode:
+    pattern: hold
+    signals: [pcVersion, pcMode]
+  part:
+    pattern: request
+    initiator: plc
+    seq: partSeq
+    seqRule: { start: 1, wrapTo: 1, step: any }
+    request: [productCode, sn]
+    active: inspecting
+    accept: seqChange | activeRise
+    stableReads: 2
+    respondAfter: activeFall
+    response: [resultCode, faultCode, snEcho]
+    ack: resultSeq
+    ackClear: onCollision
+    onSeqChangeWhileActive: lost
+    verifyWrites: true
+    decline: allowed
+    timeouts:
+      activeMax: 20min
+      response: ~ # 待确认：PLC 程序中的 resultTimeoutMs
+
+constraints:
+  - "resultCode == error || faultCode == 0"
