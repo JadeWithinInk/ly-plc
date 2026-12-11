@@ -140,28 +140,33 @@ AGENTS.md                AI 修改本仓库时必须遵守的规则
 
 ### 5.2 信号
 
+> P1 已在 `crates/ly-plc-contract` 实现解析、静态检查与点位配置生成；键名与 ly-plc 的 JSON 配置一致，用 camelCase。完整示例见 [`contracts/gluesight-v9.yaml`](../../contracts/gluesight-v9.yaml)。
+
 ```yaml
 signals:
-  partSeq:  { type: i32, writer: plc, address: DB4.DBD8, range: 0..=2147483647, none: 0 }
+  partSeq:  { type: i32, writer: plc, offset: DBD8, none: 0, label: 件序号 }
   resultCode:
     type: i16
     writer: pc
-    address: DB2.DBW12
-    enum: { 0: none, 1: ok, 2: local_out_of_tolerance, 11..=14: ng, 90: error }
+    offset: DBW12
+    label: 结果码
+    enum: { 0: none, 1: ok, 2: localOutOfTolerance, 11..=14: ng, 90: error }
   sn:       { type: string, len: 50, writer: plc, address: DB4.DBB16.50 }
 ```
 
-- `writer` 只能是 `plc` 或 `pc`，**每个信号有且只有一个写入方**。生成的点位配置中，`writer: plc` 的信号是只读点位。
-- `enum` 的键可以是单个值或闭区间。旁观和日志记录时，值会显示成名字（`resultCode=ng(12)`）。
-- `none` 表示"空"的取值。序号类信号用它区分"没有请求"。
-- 可选字段：`unit`、`description`、`poll: false`（对应现有点位配置的同名字段）。
+- `type` 与点位配置的 `dataType` 取值相同。
+- `writer` 只能是 `plc` 或 `pc`，**每个信号有且只有一个写入方**。生成的点位配置中，`writer: plc` 的信号是只读点位，`writer: pc` 的是读写点位。
+- `enum` 只用于整数类型，键可以是单个值或闭区间 `a..=b`，名字是标识符。旁观和日志记录时，值会显示成名字（`resultCode=ng(12)`）。
+- `none` 表示"空"的取值。序号类信号用它区分"没有请求"。`range` 是整数闭区间。
+- `string` / `smartString` / `bytes` 必须写 `len`，并与地址里的长度一致。
+- 生成点位用到的字段：`label`（点位名称，缺省为信号名）、`description`、`wordOrder`、`poll`（缺省 `true`）、`log`（是否记录值变化，缺省时心跳信号为 `false`，其余为 `true`）。另有 `unit` 只作说明。
+- 点位 ID 由顶层的 `points.id` 模板生成，例如 `p_{signal}`，缺省为信号名；点位的 `tags` 固定为 `[信号名]`。
+- 连接参数写在顶层 `connection`，格式与点位配置的 `connection` 相同。它是缺省的部署参数，宿主可以覆盖。
 
-### 5.3 地址：显式地址与自动布局
+### 5.3 地址：显式地址、数据区偏移与自动布局
 
-两种方式都支持，可以在同一份约定里混用。
-
-- **显式地址**：每个信号写 `address`，用于沿用已有的 PLC 程序（比如协议 9）。
-- **自动布局**：
+- **显式地址**：信号写 `address`，例如 `DB4.DBW0`，用于沿用已有的 PLC 程序。
+- **数据区偏移（仅 S7）**：信号写 `offset`，例如 `DBW0`，地址由写入方的数据区拼出：
 
   ```yaml
   layout:
@@ -169,23 +174,26 @@ signals:
     pc:  { db: 2 }
   ```
 
-  按写入方分到不同的 DB，按声明顺序排列，遵守 S7 的对齐规则：
+  协议 9 用这种写法：gluesight 允许在界面上改 DB 号，改 `layout` 就能整体搬动。
+- **自动布局（P4）**：信号不写地址，按写入方分到 `layout` 指定的 DB，按声明顺序排列，遵守 S7 的对齐规则：
   - 字和双字从偶数字节开始；
   - Bool 型按位打包；
   - STRING 从偶数字节开始，长度为 2 + n。
 
-  "每个 DB 只有一个写入方"本身就是推荐做法，协议 9 也是这么分区的。
+  "每个 DB 只有一个写入方"本身就是推荐做法，协议 9 也是这么分区的。P1 遇到未写地址的信号会报错。
 
-**地址冻结：** 自动布局的结果写进同目录下的 `<name>.lock.yaml`，记录每个信号的绝对地址，提交到仓库。之后：
+**地址冻结（P4）：** 自动布局的结果写进同目录下的 `<name>.lock.yaml`，记录每个信号的绝对地址，提交到仓库。之后：
 - 新增的信号只能追加，已有信号的地址保持不变；
 - 删除或改变类型属于不兼容变更，必须提升 `version`；
 - 静态检查会对比 lock 文件，发现地址漂移就报错。
 
 ### 5.4 通道模式
 
-一共五种模式，每种在 `ly-plc-contract` 里实现一次状态机，同时支持三个角色：发起方、应答方、旁观者。
+一共五种模式。P1 只解析和检查；P2 起每种在 `ly-plc-contract` 里实现一次状态机，同时支持三个角色：发起方、应答方、旁观者。
 
-#### `request`：带序号的请求/应答（默认）
+#### `request`：带序号的请求/应答（推荐的默认握手）
+
+每个通道都必须写 `pattern`，没有缺省模式；新设计的交互优先用 `request`。
 
 **最简形式**（新设计推荐的写法）：
 
@@ -197,7 +205,7 @@ inspect:
   request: [recipe, slot]
   response: [result, score]
   ack: ackSeq            # 应答方写：先写结果，最后写 ack=seq
-  timeout: 3s            # 从 seq 发布到 ack==seq 的最长时间
+  timeouts: { response: 3s }   # 从 seq 发布到 ack==seq 的最长时间
 ```
 
 **完整参数：**
@@ -205,21 +213,25 @@ inspect:
 | 参数 | 含义 | 默认 |
 | --- | --- | --- |
 | `initiator` | `plc` 或 `pc` | 必填 |
-| `seq` | 发起方写的序号信号 | 必填 |
-| `seq_rule` | `{ start: 1, wrap_to: 1, step: any \| increment }`；`any` 表示只看是否变化，不要求递增 | `any` |
-| `request` | 请求字段。必须写在 `seq` 之前（作为静态检查规则；旁观时按时间戳校验） | `[]` |
-| `active` | 可选的"处理中"电平信号，由发起方写，在 `seq` 之后置 1 | 无 |
-| `accept` | 何时算"已收到"：`seq_change`、`active_rise`，或两者任一（`seq_change \| active_rise`） | 有 `active` 时为后者，否则为前者 |
-| `stable_reads` | 连续几次轮询内容一致才确认收到（去抖，属于读取策略） | 1 |
-| `accept_ack` | 可选，应答方回写"已收到"所用的信号 | 无 |
-| `respond_after` | `accept`（收到就可以应答），或 `active_fall`（必须等电平回落） | `accept` |
-| `response` | 应答字段，必须写在 `ack` 之前 | `[]` |
-| `ack` | 应答方写的回显序号信号 | 必填 |
-| `ack_clear` | `none`，或 `on_collision`：新请求到达时 ack 恰好等于新序号，应答方先把 ack 写成 `none` | `none` |
-| `on_seq_change_while_active` | `lost`：处理中序号变化，本次记为丢失，不应答 | `lost` |
-| `verify_writes` | 应答方每次写入后读回确认（对应 `write_point_verified` 或 `poll_now`） | `false` |
-| `timeouts` | `{ response: 应答期限, active_max: 电平保持上限, accept: 确认收到的期限 }` | 只有 `response` 必填 |
-| `decline` | 应答方可以不应答（不就绪时跳过），由发起方超时处理 | `allowed` |
+| `seq` | 发起方写的序号信号，整数类型 | 必填 |
+| `seqRule` | `{ start: 1, wrapTo: 1, step: any \| increment }`；`any` 表示只看是否变化，不要求递增。`start`、`wrapTo` 须在 seq 的取值范围（`range`，缺省为类型范围）内，且不等于 `none`；`increment` 时 `none` 不能落在递增经过的区间里 | `any` |
+| `request` | 请求字段，由发起方写，必须写在 `seq` 之前（旁观时按时间戳校验） | `[]` |
+| `active` | 可选的"处理中"电平信号（bool），由发起方写，在 `seq` 之后置 1 | 无 |
+| `accept` | 何时算"已收到"：`seqChange`、`activeRise`，或两者任一（`seqChange \| activeRise`） | 有 `active` 时为后者，否则为前者 |
+| `stableReads` | 连续几次轮询内容一致才确认收到（去抖，属于读取策略），至少 1 | 1 |
+| `acceptAck` | 可选，应答方回写"已收到"所用的信号，规则同 `ack` | 无 |
+| `respondAfter` | `accept`（收到就可以应答），或 `activeFall`（必须等电平回落） | `accept` |
+| `response` | 应答字段，由应答方写，必须写在 `ack` 之前 | `[]` |
+| `ack` | 应答方写的回显序号信号：类型同 seq，取值范围能装下全部有效序号，`none` 不能是有效序号（否则清除后与应答无法区分） | 必填 |
+| `ackClear` | `none`，或 `onCollision`：新请求到达时 ack 恰好等于新序号，应答方先把 ack 写成 `none`（ack 信号必须写 `none`） | `none` |
+| `onSeqChangeWhileActive` | `lost`：处理中序号变化，本次记为丢失，不应答 | `lost` |
+| `verifyWrites` | 应答方每次写入后读回确认（对应 `write_point_verified` 或 `poll_now`） | `false` |
+| `timeouts` | `{ response: 应答期限, activeMax: 电平保持上限, accept: 确认收到的期限 }`；都必须大于 0；`response` 未写或为 `~` 时报"待定"警告；`activeMax` 需要 `active` | 无 |
+| `decline` | `allowed`：应答方可以不应答（不就绪时跳过），由发起方超时处理；或 `forbidden` | `allowed` |
+
+时长写成毫秒整数，或带单位 `ms` / `s` / `min` / `h` 的字符串；换算成毫秒溢出时报解析错误。
+
+通道用到的信号（包括 `state` 观察的信号）都必须参与轮询（不能 `poll: false`），旁观者靠周期读数判断。
 
 #### `heartbeat`：双方各自维护的心跳计数
 
@@ -227,27 +239,43 @@ inspect:
 heartbeat:
   pattern: heartbeat
   plc: { signal: plcHeartbeat, timeout: 3s }
-  pc:  { signal: pcHeartbeat, period: 500ms }   # 由引擎现有的 HeartbeatConfig 负责翻转
+  pc:  { signal: pcHeartbeat, period: 500ms }   # 生成点位配置的 heartbeat，由引擎翻转
 ```
+
+两侧至少写一侧，信号为整数类型。整个约定最多一个 PC 侧心跳（引擎只支持一个心跳点位）。引擎在每轮轮询时才检查是否该翻转，所以 `period` 不能小于轮询周期；PLC 侧的 `timeout` 必须大于轮询周期。
 
 #### `version`：接口版本校验
 
-双方各自写一个版本号。连接后校验 `plc == pc == contract.version`，不一致时整个约定进入"未就绪"状态。
+```yaml
+version: { pattern: version, plc: plcVersion, pc: pcVersion }
+```
+
+双方各自写一个版本号，也可以只写一侧（只校验那一侧）。信号为整数类型，`version` 要在信号的 `range`（缺省为类型范围）内。连接后校验写了的各侧都等于 `contract.version`，不一致时整个约定进入"未就绪"状态。
 
 #### `hold`：常驻输出
 
-由一方持续保持某个值。发现被改动（比如 PLC 重启后被清零）就重写，并对重写日志限频。协议 9 中的 `pcVersion`、`pcMode` 属于这种。
+```yaml
+mode: { pattern: hold, by: pc, signals: [pcVersion, pcMode] }
+```
+
+由 `by` 一方（缺省 `pc`）持续保持这些信号。发现被改动（比如 PLC 重启后被清零）就重写，并对重写日志限频。`hold` 不能包含 `request` / `heartbeat` 负责写的信号（会覆盖应答序号或心跳）；与 `version` 共用信号可以，协议 9 的 `pcVersion` 就是这样。
 
 #### `state`：枚举状态字
 
-带合法的状态转换表 `transitions: { idle: [running], running: [idle, fault], fault: [idle] }`。旁观时出现非法转换会被标记出来。
+```yaml
+status: { pattern: state, signal: plcState, transitions: { idle: [running], running: [idle, fault], fault: [idle] } }
+```
+
+信号必须有至少一个枚举值，转换表里只能用它的枚举名。`state` 只观察，不占用信号。旁观时出现非法转换会被标记出来。
 
 ### 5.5 约束表达式
 
-用于跨字段的校验和写入前置条件，只支持很小的一套语法：
-- 比较：`== != < <= > >=`；
-- 逻辑：`&& || !`；
-- 取值：信号名、枚举名、数字或字符串字面量。
+用于跨字段的校验和写入前置条件，只支持很小的一套语法（自己实现，没有引入表达式库）：
+- 比较：`== != < <= > >=`；逻辑：`&& || !`；括号。
+- 优先级从高到低：比较、`!`、`&&`、`||`。`!` 作用于其后的整个比较：`!seq == 1` 即 `!(seq == 1)`。
+- 操作数：信号名、枚举名、`true` / `false`、整数（`-3`，超出 i64 报错）、小数（`0.5`、`-1.25`，小数点两侧都要有数字，不支持 `.5`、`1.`、指数）、字符串（单引号或双引号括起，不支持转义，所以不能同时含两种引号）。
+- `!` 与括号的嵌套不超过 32 层。
+- `true`、`false` 是关键字，不能用作信号名或枚举名。
 
 不支持函数、变量赋值和循环。
 
@@ -256,95 +284,76 @@ constraints:
   - "resultCode == error || faultCode == 0"
 ```
 
+名字先当信号名。与带枚举的信号比较时，不是信号名的名字当作对面信号的枚举名（落在该名字的任一区间内即相等）；同时是两者时报歧义。枚举名和布尔值只能用 `==` / `!=`；两侧类型必须一致；bool 信号可以单独作为条件。
+
+求值：整数之间按精确值比较，整数与小数按浮点比较；信号读数的类型与信号类型不符（比如整数信号读到小数、读到 NaN）时返回错误，不会当作条件成立或不成立。
+
 用在三个地方：旁观时逐条校验、扮演角色时拒绝发出违规写入、安全策略的前置条件（第 9 节）。
 
 ### 5.6 静态检查
 
-- 每个信号只有一个写入方；通道的读写方向与信号的 `writer` 一致。
-- `request` 和 `response` 字段由正确的一方写；`seq`、`ack`、`active` 不能同时被别的通道占用。
-- 不允许脉冲信号：轮询方要靠它判断事件的信号，必须是电平或序号。
-- 地址不重叠；单个信号不超过 PDU 容量限制（复用 `PlcConfig::validate`）。
-- 和 lock 文件一致；不兼容的变更必须提升 `version`。
-- 约束表达式里引用的信号和枚举名都存在。
+P1 已实现（`Contract::check`，结果分错误和警告，带出错位置如 `channels.part.ack`）：
+- 信号名、通道名、枚举名是标识符且不是 `true` / `false`；`points.id` 模板包含 `{signal}`。
+- 解析阶段：未知字段（包括 `connection` 及其子配置里写错的键名）、重复的键、无法识别的时长直接报错。
+- 每个信号有地址（`address` 与 `offset` 二选一）；地址能被协议解析；PC 写的信号所在区域可写；`len` 与地址一致。
+- 地址不重叠（同一字节里的不同 S7 位不算重叠）；Modbus / MC 的同一个字里，不同写入方各写一位也算冲突（写位要读改写整个字，会覆盖对方在两步之间的更新）。
+- `len` 在类型允许的范围内（STRING 1–254，bytes 1–256）。
+- `enum`、`range`、`none` 只用于整数类型且在类型范围内；枚举区间不重叠。
+- 通道引用的信号存在、参与轮询，读写方向与信号的 `writer` 一致，类型符合模式要求；`seq`、`ack`、`active`、请求和应答字段、心跳信号只能属于一个通道，`hold` 不能重写它们。
+- 序号与哨兵：`ack` / `acceptAck` 的范围装得下全部有效序号，它们的 `none` 不是有效序号；递增序号不经过 `none`。
+- 时序：各时长大于 0；心跳与轮询周期的关系（见 5.4）。
+- 各模式参数之间的依赖（见 5.4）。
+- 约束表达式能解析，引用的信号和枚举名存在，类型一致。
+- 最后用生成的点位配置跑一遍 `PlcConfig::validate`（PDU 容量、轮询周期等）。
+
+计划中：
+- 不允许脉冲信号（需要在约定里标出信号是电平还是脉冲，P2 起结合旁观实现）。
+- 和 lock 文件一致；不兼容的变更必须提升 `version`（P4）。
 
 ### 5.7 生成的产物
 
-| 产物 | 用途 |
-| --- | --- |
-| 点位配置 JSON（`PlcConfig`） | 上位机直接加载。协议 9 要求生成结果与 `s7_phase1_config` 完全相同，作为对照测试 |
-| SCL 源码：每个写入方一个 UDT，加上 DB 声明 | 通过 Openness 导入 TIA 工程（第 10 节） |
-| SCL 握手 FB 模板（可选） | 应答方或发起方的标准实现，PLC 工程师在此基础上补业务逻辑 |
-| 通道运行时 API | 业务软件直接调用，例如 `channel("part").serve(\|req\| ...)`，不用再手写握手 |
-| 人能读的接口表（Markdown） | 与 PLC 工程师评审，替代现在手写的协议说明 |
+| 产物 | 用途 | 阶段 |
+| --- | --- | --- |
+| 点位配置（`PlcConfig`） | 上位机直接加载。协议 9 的生成结果与 `s7_phase1_config` 完全相同，有对照测试 | P1 已完成 |
+| SCL 源码：每个写入方一个 UDT，加上 DB 声明 | 通过 Openness 导入 TIA 工程（第 10 节） | P4 |
+| SCL 握手 FB 模板（可选） | 应答方或发起方的标准实现，PLC 工程师在此基础上补业务逻辑 | P4 |
+| 通道运行时 API | 业务软件直接调用，例如 `channel("part").serve(\|req\| ...)`，不用再手写握手 | P3 / P5 |
+| 人能读的接口表（Markdown） | 与 PLC 工程师评审，替代现在手写的协议说明 | 待排期 |
+
+`cargo run -p ly-plc-contract --example contract -- <约定文件>` 打印检查结果和生成的点位配置。
 
 ### 5.8 示例：gluesight 协议 9
 
+完整文件：[`contracts/gluesight-v9.yaml`](../../contracts/gluesight-v9.yaml)。核心的 `part` 通道：
+
 ```yaml
-interface: gluesight
-version: 9
-connection: { protocol: s7, byteOrder: ABCD }
-
-signals:
-  # PLC 写，DB4
-  plcVersion:   { type: i16, writer: plc, address: DB4.DBW0 }
-  plcHeartbeat: { type: i16, writer: plc, address: DB4.DBW2 }
-  inspecting:   { type: bool, writer: plc, address: DB4.DBX4.0 }
-  partSeq:      { type: i32, writer: plc, address: DB4.DBD8, none: 0 }
-  productCode:  { type: i16, writer: plc, address: DB4.DBW12 }
-  sn:           { type: string, len: 50, writer: plc, address: DB4.DBB16.50 }
-  # PC 写，DB2
-  pcVersion:    { type: i16, writer: pc, address: DB2.DBW0 }
-  pcHeartbeat:  { type: i16, writer: pc, address: DB2.DBW2 }
-  pcMode:       { type: i16, writer: pc, address: DB2.DBW6, enum: { 0: normal, 1: maintenance } }
-  resultSeq:    { type: i32, writer: pc, address: DB2.DBD8, none: 0 }
-  resultCode:
-    type: i16
-    writer: pc
-    address: DB2.DBW12
-    enum: { 0: none, 1: ok, 2: local_out_of_tolerance, 11..=14: ng, 90: error }
-  faultCode:    { type: i16, writer: pc, address: DB2.DBW14, range: 0..=100 }
-  snEcho:       { type: string, len: 50, writer: pc, address: DB2.DBB16.50 }
-
-channels:
-  version:
-    pattern: version
-    plc: plcVersion
-    pc: pcVersion
-  heartbeat:
-    pattern: heartbeat
-    plc: { signal: plcHeartbeat, timeout: 3s }
-    pc:  { signal: pcHeartbeat, period: 500ms }
-  mode:
-    pattern: hold
-    signals: [pcVersion, pcMode]
-  part:
-    pattern: request
-    initiator: plc
-    seq: partSeq
-    seq_rule: { start: 1, wrap_to: 1, step: any }
-    request: [productCode, sn]
-    active: inspecting
-    accept: seq_change | active_rise
-    stable_reads: 2
-    respond_after: active_fall
-    response: [resultCode, faultCode, snEcho]
-    ack: resultSeq
-    ack_clear: on_collision
-    on_seq_change_while_active: lost
-    verify_writes: true
-    decline: allowed
-    timeouts:
-      active_max: 20min
-      response: ~        # 待确认：PLC 程序中的 resultTimeoutMs
-
-constraints:
-  - "resultCode == error || faultCode == 0"
+part:
+  pattern: request
+  initiator: plc
+  seq: partSeq
+  seqRule: { start: 1, wrapTo: 1, step: any }
+  request: [productCode, sn]
+  active: inspecting
+  accept: seqChange | activeRise
+  stableReads: 2
+  respondAfter: activeFall
+  response: [resultCode, faultCode, snEcho]
+  ack: resultSeq
+  ackClear: onCollision
+  onSeqChangeWhileActive: lost
+  verifyWrites: true
+  decline: allowed
+  timeouts:
+    activeMax: 20min
+    response: ~        # 待确认：PLC 程序中的 resultTimeoutMs
 ```
 
+检查结果只有一条警告：`channels.part.timeouts.response` 应答期限待定。
+
 **用约定的视角看协议 9 暴露出的问题。** 这些不是要立刻修改的地方，而是将来出协议 10 时的输入：
-- 没有 `accept_ack`：PLC 无法区分"PC 跳过了这一件"和"PC 处理得慢"，只能等超时。
-- `ack_clear` 是 PC 单方面清零，PLC 不确认。
-- 机械臂与 PLC 之间的 PartArrived、PartDone 脉冲和 Line0 门控不属于 PC–PLC 约定的范围。约定可以用 `external:` 段记录它们作为文档，但不生成点位，也不参与校验。
+- 没有 `acceptAck`：PLC 无法区分"PC 跳过了这一件"和"PC 处理得慢"，只能等超时。
+- `ackClear` 是 PC 单方面清零，PLC 不确认。
+- 机械臂与 PLC 之间的 PartArrived、PartDone 脉冲和 Line0 门控不属于 PC–PLC 约定的范围。以后可以加一个 `external:` 段记录它们作为文档，但不生成点位，也不参与校验（尚未实现）。
 
 ## 6. 三种运行方式
 
@@ -499,7 +508,7 @@ impl<H: PlcHost> PlcTools<H> {
 | 阶段 | 内容 | 验收标准 |
 | --- | --- | --- |
 | P0 | workspace 改造；`AGENTS.md`；日志库加 `actor` 列 | 现有测试全部通过；对外 API 只新增 `actor` 相关内容（`LogEntry` / `LogQuery` 加字段属于破坏性变更，见 CHANGELOG 0.5.0） |
-| P1 | `ly-plc-contract`：解析、静态检查、显式地址、点位配置生成器；写出 `contracts/gluesight-v9.yaml` | 生成的配置与 gluesight `s7_phase1_config` 完全一致 |
+| P1 | `ly-plc-contract`：解析、静态检查、显式地址与数据区偏移、点位配置生成器、约束表达式；写出 `contracts/gluesight-v9.yaml` | 生成的配置与 gluesight `s7_phase1_config` 完全一致（含改 DB 号） |
 | P2 | 通道状态机的旁观角色 + `transactions` 表；`ly-plc-tools` 的只读工具；嵌入 gluesight | AI 在 gluesight 里能查状态、看时间线、按 `part#n` 定位问题 |
 | P3 | `ly-plc-sim`；发起方和应答方状态机；场景执行器；写类工具与安全策略 | 用场景扮演 PLC 测试 gluesight，覆盖丢件、撞号、断线、心跳停止 |
 | P4 | 自动布局与 lock 文件；SCL 生成；读取 CPU 状态和诊断；与工程适配器联调 | 从约定出发，在 PLCSIM Advanced 上完成导入 → 编译 → 下载 → 验收场景全部通过 |
@@ -509,7 +518,7 @@ impl<H: PlcHost> PlcTools<H> {
 
 1. 协议 9 中 PLC 侧的应答超时（`resultTimeoutMs`）具体是多少，需要和 PLC 程序核对。
 2. ~~gluesight 的 MCP 是否迁移到 rmcp~~：已确定逐步统一到 rmcp（第 8.3 节）。
-3. 是否把 `accept_ack` 纳入协议 10，解决"跳过"和"处理慢"无法区分的问题。
-4. 约束表达式是否够用，还是需要引入现成的表达式库（比如 `evalexpr`），而不是自己写。
+3. 是否把 `acceptAck` 纳入协议 10，解决"跳过"和"处理慢"无法区分的问题。
+4. ~~约束表达式用现成库还是自己写~~：P1 自己实现（见 5.5），因为需要按约定解析枚举名并给出中文错误。
 5. 关联 ID 的格式，以及 LyFlow 侧怎么记录宿主传来的 `cycle_id`：用 label 还是单独的 metadata 字段。
 6. 本机 TIA Portal 和 Openness 的版本与授权情况；PLCSIM Advanced 是否可用。

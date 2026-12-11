@@ -8,6 +8,8 @@ license = "MIT"
 repository = "https://github.com/JadeWithinInk/ly-plc"
 
 [workspace.dependencies]
+ly-plc = { path = "crates/ly-plc", version = "0.5.0" }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 async-trait = "0.1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

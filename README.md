@@ -114,7 +114,19 @@ agent.write_point_verified("result", &json!(2), VerifyOptions::default()).await?
 
 ## 仓库结构
 
-Cargo workspace：`crates/ly-plc` 是通讯库本身，后续的接口约定、模拟服务端、MCP 工具层等按 [设计文档](docs/design/ai-assisted-plc.md) 逐个加为 `crates/` 下的独立 crate。`tools/` 是各协议的 Python 测试服务端与 probe 配置。修改本仓库前先读 [AGENTS.md](AGENTS.md)。
+Cargo workspace，按 [设计文档](docs/design/ai-assisted-plc.md) 分期加入：
+
+| 路径 | 内容 |
+| --- | --- |
+| `crates/ly-plc` | 通讯库本身 |
+| `crates/ly-plc-contract` | PC–PLC 接口约定（YAML）：解析、静态检查、生成点位配置 |
+| `contracts/` | 约定文件，如 gluesight 协议 9 |
+| `tools/` | 各协议的 Python 测试服务端与 probe 配置 |
+
+```bash
+cargo run -p ly-plc-contract --example contract -- contracts/gluesight-v9.yaml   # 检查约定并打印生成的点位配置
+```
+修改本仓库前先读 [AGENTS.md](AGENTS.md)。
 
 外部工程以 git 依赖引用时写法不变（cargo 按包名在仓库里查找）：
 
