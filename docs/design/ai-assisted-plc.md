@@ -20,7 +20,7 @@
 
 - 不在本仓库实现 PLC 程序的运行环境（软 PLC 或 IEC 61131-3 解释器）。验证 PLC 程序使用 PLCSIM Advanced 或真机。
 - 不在本仓库调用 TIA Openness（它是 .NET 接口，需要本机装有 TIA Portal）。这部分放在独立的工程适配器仓库，见第 10 节。
-- 不做给 AI 用的通用 CLI。AI 的入口只有 MCP；`examples/probe.rs` 保留为开发时的小工具。
+- 不做给 AI 用的通用 CLI。AI 的入口只有 MCP；`crates/ly-plc/examples/probe.rs` 保留为开发时的小工具。
 
 ## 2. 现状
 
@@ -30,13 +30,13 @@
 - `poll_count` 的语义：读到它大于写入时记下的值，缓存里的值就一定是写入之后读到的。
 - 错误已分类：`PlcError` 带 kind，`is_link()` 区分链路类错误。
 - SQLite 日志库，带 `context` 关联列。
-- 测试：有进程内的 S7 测试服务端（`tests/support`），也有对着 snap7 的端到端测试。
+- 测试：有进程内的 S7 测试服务端（`crates/ly-plc/tests/support`），也有对着 snap7 的端到端测试。
 
 **缺口：**
 - 点位只有地址和类型，没有含义（枚举值代表什么、由谁写）。
 - 交互规则只存在于业务代码里。
 - 没有给 AI 的操作入口。
-- 没有写入策略，也没有操作来源（actor）审计。
+- 没有写入策略。操作来源（actor）审计已在 0.5.0（P0）加入。
 - 只有协议客户端，没有可复用的协议服务端。
 
 ### 2.2 ly-gluesight 的协议 9（第一个要用约定文件表达的真实案例）
@@ -498,7 +498,7 @@ impl<H: PlcHost> PlcTools<H> {
 
 | 阶段 | 内容 | 验收标准 |
 | --- | --- | --- |
-| P0 | workspace 改造；`AGENTS.md`；日志库加 `actor` 列 | 现有测试全部通过，对外 API 不变 |
+| P0 | workspace 改造；`AGENTS.md`；日志库加 `actor` 列 | 现有测试全部通过；对外 API 只新增 `actor` 相关内容（`LogEntry` / `LogQuery` 加字段属于破坏性变更，见 CHANGELOG 0.5.0） |
 | P1 | `ly-plc-contract`：解析、静态检查、显式地址、点位配置生成器；写出 `contracts/gluesight-v9.yaml` | 生成的配置与 gluesight `s7_phase1_config` 完全一致 |
 | P2 | 通道状态机的旁观角色 + `transactions` 表；`ly-plc-tools` 的只读工具；嵌入 gluesight | AI 在 gluesight 里能查状态、看时间线、按 `part#n` 定位问题 |
 | P3 | `ly-plc-sim`；发起方和应答方状态机；场景执行器；写类工具与安全策略 | 用场景扮演 PLC 测试 gluesight，覆盖丢件、撞号、断线、心跳停止 |

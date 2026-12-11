@@ -344,13 +344,14 @@ impl Shared {
     }
 
     /// 驱动错误：链路类的在放开驱动锁之前关掉连接（超时后迟到的应答会错位到下一次请求上），
-    /// 排在锁后面的请求只会看到未连接；留给轮询任务按掉线处理。
+    /// 并清掉日志关联上下文（关联点位的值已不可信），排在锁后面的请求只会看到未连接；留给轮询任务按掉线处理。
     async fn driver_failed(&self, driver: &mut Driver, e: DriverError) -> PlcError {
         let error = PlcError::from(e);
         if error.is_link() {
             if let Some(mut d) = driver.take() {
                 d.close().await;
             }
+            self.log_context.lock().unwrap().1 = None;
             *self.link_fault.lock().unwrap() = Some(error.clone());
         }
         error

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{EventSink, PlcEvent};
@@ -143,7 +143,8 @@ pub struct LogQuery {
     pub point_id: Option<String>,
     /// 按关联上下文精确匹配，如 `requestSeq=12`。
     pub context: Option<String>,
-    /// 按操作来源精确匹配，如 `agent:claude-code`；`agent` 匹配全部 AI 客户端。
+    /// 按操作来源精确匹配，如 `agent:claude-code`；`agent` 匹配全部 AI 客户端（`agent:` 开头，区分大小写）。
+    /// `None` 或空串不筛选。
     pub actor: Option<String>,
     pub keyword: Option<String>,
     pub limit: Option<u32>,
@@ -186,20 +187,24 @@ CREATE INDEX IF NOT EXISTS idx_plc_log_ts ON plc_log(ts);
 CREATE INDEX IF NOT EXISTS idx_plc_log_point ON plc_log(point_id, ts);
 ";
 
-/// 旧库缺列时补上空列（0.3 及以前没有 context，0.4 及以前没有 actor），旧记录为空。
-fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+/// 建表，旧库缺列时补上空列（0.3 及以前没有 context，0.4 及以前没有 actor），旧记录为空。
+/// 在写事务里查列和补列，多个进程同时打开旧库时不会重复补列。
+fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
     for column in ["context", "actor"] {
-        let present = conn
+        let present = tx
             .prepare("SELECT 1 FROM pragma_table_info('plc_log') WHERE name = ?1")?
             .exists([column])?;
         if !present {
-            conn.execute_batch(&format!("ALTER TABLE plc_log ADD COLUMN {column} TEXT;"))?;
+            tx.execute_batch(&format!("ALTER TABLE plc_log ADD COLUMN {column} TEXT;"))?;
         }
     }
-    conn.execute_batch(
+    tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_plc_log_context ON plc_log(context, ts);
          CREATE INDEX IF NOT EXISTS idx_plc_log_actor ON plc_log(actor, ts);",
-    )
+    )?;
+    tx.commit()
 }
 
 const COLUMNS: &str =
@@ -234,11 +239,8 @@ impl Logbook {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
         }
-        let writer = open_conn(path).map_err(|e| format!("打开日志库失败: {e}"))?;
-        writer
-            .execute_batch(SCHEMA)
-            .and_then(|_| add_missing_columns(&writer))
-            .map_err(|e| format!("初始化日志库失败: {e}"))?;
+        let mut writer = open_conn(path).map_err(|e| format!("打开日志库失败: {e}"))?;
+        init_schema(&mut writer).map_err(|e| format!("初始化日志库失败: {e}"))?;
         let reader = open_conn(path).map_err(|e| format!("打开日志库失败: {e}"))?;
         let retention = Arc::new(AtomicU32::new(retention_days));
         let (tx, rx) = mpsc::channel();
@@ -288,7 +290,7 @@ impl Logbook {
             args.push(SqlValue::Text(c.clone()));
         }
         match q.actor.as_deref().filter(|s| !s.is_empty()) {
-            Some("agent") => clauses.push("actor LIKE 'agent:%'".into()),
+            Some("agent") => clauses.push("actor GLOB 'agent:*'".into()),
             Some(a) => {
                 clauses.push("actor = ?".into());
                 args.push(SqlValue::Text(a.into()));

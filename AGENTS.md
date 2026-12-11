@@ -12,15 +12,15 @@
 
 1. **驱动锁串行**：周期轮询、`poll_now`、`read_now`、写入、心跳共用同一把驱动锁，按先后串行。任何新的访问 PLC 的路径都必须走这把锁。
 2. **链路错误先断再放锁**：遇到链路类错误（`PlcError::is_link()`：`Offline` / `Link` / `Timeout`）必须在放开驱动锁之前关掉连接，交给轮询任务按掉线处理并重连。否则超时后迟到的应答会错位到排在锁后面的下一次请求上。
-3. **`poll_count` 语义**：轮询在持有驱动锁期间读取、发布新值并递增 `poll_count`。`write_point` 返回时记下 `poll_count = n`，之后读到 `poll_count > n`，缓存里的值就一定读于写入之后。不能改成先放锁再发布。
-4. **区域不拆分**：单个点位的区域不拆成多次请求；合并读取的长度不超过协商 PDU 的单帧容量（读 PDU − 18、可写点位 PDU − 28 字节）。超出配置时 `validate()` 拒绝，超出协商值时返回 `Rejected` 且不发请求。
-5. **`poll: false`** 的点位不参与轮询、不能配 `edge`，但可以写和 `read_now`。
+3. **`poll_count` 语义**：轮询在持有驱动锁期间读取、发布新值并递增 `poll_count`。`write_point` 返回时记下 `poll_count = n`，之后读到 `poll_count > n`，缓存里的值就一定读于写入之后。不能改成先放锁再发布。每轮都计数，值没变时缓存里的 `PointValue.ts` 保持上次变化的时间，不代表最近一次读取的时间。
+4. **区域不拆分（S7）**：单个点位的区域不拆成多次请求；合并读取的长度不超过协商 PDU 的单帧容量（读 PDU − 18、可写点位 PDU − 28 字节）。超出配置的 `pduSize` 时 `validate()` 拒绝；超出协商出的 PDU 时不发请求，`read_now` / 写入直接返回 `Rejected`，周期轮询与 `poll_now` 把 `Rejected` 写进该点位缓存的 `error`。
+5. **`poll: false`** 的点位不参与轮询、不能配 `edge`，可以 `read_now`；写入照常受 `access` 限制，只读点位写入返回 `Invalid`。
 6. **错误分类**：新的失败情况归入现有的 `PlcError` 变体，`is_link()` 只对确实需要重连的情况为真。调用方（包括 MCP 工具层）按 kind 判断，不解析错误文本。
-7. **日志关联上下文与操作来源**：`context` 取同一轮轮询的读数，换连接、断开、读失败时清空；`actor` 只来自 `PlcEngine::with_actor`，不要给未标注的写入填默认值。
+7. **日志关联上下文与操作来源**：`context` 取同一轮轮询的读数；换连接、断开、关联点位读失败时清空，任何操作遇到链路类错误时在断开连接的同时清空（不等轮询任务处理掉线）。`actor` 只来自 `PlcEngine::with_actor`，不要给未标注的写入填默认值。
 
 ## 日志库
 
-- 表结构只加列，不改、不删列。新列在 `Logbook::open` 时对旧库补齐（`add_missing_columns`），并在 `tests/engine_s7.rs` 的旧库测试里加上该版本的建表语句。
+- 表结构只加列，不改、不删列。新列在 `Logbook::open` 时对旧库补齐（`init_schema`，在 IMMEDIATE 写事务里查列和补列，避免多个进程同时打开时重复补列），并在 `tests/engine_s7.rs` 的旧库测试里加上该版本的建表语句。
 - `LogEntry` / `LogQuery` 加字段属于破坏性变更（外部有结构体字面量），写进 CHANGELOG。
 
 ## 测试
@@ -29,8 +29,10 @@
 cargo fmt --all
 cargo clippy --all-targets
 cargo test
-LY_PLC_S7_PYTHON=<装了 python-snap7 的 python> cargo test --test e2e_snap7 -- --ignored --nocapture
+LY_PLC_S7_PYTHON=<装了 python-snap7 的 python 的绝对路径> cargo test --test e2e_snap7 -- --ignored --nocapture
 ```
+
+- `LY_PLC_S7_PYTHON` 写解释器的绝对路径：集成测试在 `crates/ly-plc` 下运行，相对路径会找不到。脚本取自仓库的 `tools/`，需要完整的源码 checkout，crate 发布包里没有。
 
 - 引擎行为的改动在 `crates/ly-plc/tests/engine_s7.rs` 里对着进程内 S7 测试服务端（`tests/support`）写测试。它能记录每次读请求、拒绝 COTP、只收不回（超时）、掐断连接、写入后改回原值（`pin_db`），优先用这些手段构造异常，不要依赖真实 PLC。
 - 测试与示例只连本机测试服务端，不连真实设备。

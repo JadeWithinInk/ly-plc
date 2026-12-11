@@ -136,7 +136,9 @@ cargo run --example probe -- config.json 点位ID=值 ...
 
 ```bash
 cargo test                       # 单测 + 对着进程内 S7 测试服务端（tests/support）的集成测试
-LY_PLC_S7_PYTHON=<装了 python-snap7 的 python> cargo test --test e2e_snap7 -- --ignored --nocapture
+LY_PLC_S7_PYTHON=<装了 python-snap7 的 python 的绝对路径> cargo test --test e2e_snap7 -- --ignored --nocapture
 ```
+
+`LY_PLC_S7_PYTHON` 写解释器的绝对路径：集成测试在 `crates/ly-plc` 下运行，相对路径会找不到。脚本取自仓库的 `tools/`，需要完整的源码 checkout，crate 发布包里没有。
 
 `tests/support` 是只实现驱动所需报文的 S7 服务端，能记录每次读请求、拒绝 COTP、只收不回、掐断连接、写入后改回原值；`e2e_snap7` 对着 `tools/s7_server.py` 跑同样的能力。

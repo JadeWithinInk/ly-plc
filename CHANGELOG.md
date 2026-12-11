@@ -5,7 +5,12 @@
 ### 新增
 
 - `PlcEngine::with_actor(Actor)` 返回 `ActorScope`，提供 `write_point` / `write_point_verified`，经它写入的日志（含读回不一致的警告）带操作来源 `actor`：`app`、`user`、`agent:<客户端>`。直接调用 `PlcEngine` 上的方法不带。
-- `LogQuery.actor` 按操作来源精确查询，`agent` 匹配全部 AI 客户端。
+- `LogQuery.actor` 按操作来源精确查询，`agent` 匹配全部 AI 客户端（`agent:` 开头，区分大小写）。
+
+### 修复
+
+- 按需读、写入遇到链路类错误时，在断开连接的同时清掉日志关联上下文。此前要等轮询任务处理掉线才清，这期间的写入（返回 `Offline`）日志仍带掉线前的上下文，会被归到旧工件下。
+- 打开日志库时在 IMMEDIATE 写事务里建表、补列，多个进程同时打开旧库时不再因重复补列失败。
 
 ### 破坏性变更
 
