@@ -78,6 +78,36 @@ pub struct LogContext {
     pub label: String,
 }
 
+/// 一次轮询（周期轮询或 [`PlcEngine::poll_now`]）读到的全部参与轮询的点位，交给观察者。
+#[derive(Clone, Debug)]
+pub struct PollFrame {
+    /// 连接轮次：每次连上 PLC（含重连）加一，从 1 开始。
+    pub session: u64,
+    /// 计入这次轮询之后的 [`PlcStatus::poll_count`]。
+    pub poll_count: u64,
+    pub ts: i64,
+    /// 本轮读数，键为点位 ID。值没变的点位也在其中，`ts` 是本轮的时间。
+    pub values: HashMap<String, PointValue>,
+}
+
+/// 观察者收到的通知，见 [`PlcEngine::add_observer`]。
+#[derive(Clone, Debug)]
+pub enum Observation {
+    Poll(PollFrame),
+    /// 连接轮次 `session` 结束：链路出错、手动断开或换连接。
+    LinkDown {
+        session: u64,
+        ts: i64,
+    },
+}
+
+/// 轮询观察者。在持有驱动锁期间同步调用，必须很快返回，不能阻塞或等待引擎。
+pub type Observer = Arc<dyn Fn(&Observation) + Send + Sync>;
+
+/// [`PlcEngine::add_observer`] 返回的编号，用于 [`PlcEngine::remove_observer`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObserverId(u64);
+
 /// [`PlcEngine::write_point_verified`] 的参数：最多写几次，每次写后等多久再读回。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyOptions {
@@ -267,6 +297,9 @@ struct Shared {
     sim: Arc<Mutex<SimMemory>>,
     logbook: Arc<Logbook>,
     sink: EventSink,
+    observers: Mutex<(u64, Vec<(ObserverId, Observer)>)>,
+    /// 已用过的连接轮次与当前是否连着。
+    session: Mutex<(u64, bool)>,
 }
 
 pub struct PlcEngine {
@@ -297,6 +330,44 @@ impl Shared {
 
     fn emit(&self, event: PlcEvent) {
         (self.sink)(event);
+    }
+
+    fn has_observers(&self) -> bool {
+        !self.observers.lock().unwrap().1.is_empty()
+    }
+
+    fn notify(&self, observation: &Observation) {
+        let observers: Vec<Observer> = self
+            .observers
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect();
+        for f in observers {
+            f(observation);
+        }
+    }
+
+    fn begin_session(&self) {
+        let mut s = self.session.lock().unwrap();
+        s.0 += 1;
+        s.1 = true;
+    }
+
+    /// 结束当前连接轮次并通知观察者；没有连着时什么都不做。
+    fn end_session(&self) {
+        let ended = {
+            let mut s = self.session.lock().unwrap();
+            std::mem::replace(&mut s.1, false).then_some(s.0)
+        };
+        if let Some(session) = ended {
+            self.notify(&Observation::LinkDown {
+                session,
+                ts: now_ms(),
+            });
+        }
     }
 
     fn update_status(&self, f: impl FnOnce(&mut PlcStatus)) {
@@ -353,6 +424,7 @@ impl Shared {
             }
             self.log_context.lock().unwrap().1 = None;
             *self.link_fault.lock().unwrap() = Some(error.clone());
+            self.end_session();
         }
         error
     }
@@ -518,6 +590,7 @@ impl Shared {
             }
         }
 
+        let frame_values = self.has_observers().then(|| fresh.clone());
         self.apply(c, fresh);
         let mut s = self.status.lock().unwrap();
         s.poll_count += 1;
@@ -525,7 +598,17 @@ impl Shared {
         if !on_demand {
             s.cycle_ms = Some(started.elapsed().as_millis() as u64);
         }
+        let poll_count = s.poll_count;
         drop(s);
+        if let Some(values) = frame_values {
+            let session = self.session.lock().unwrap().0;
+            self.notify(&Observation::Poll(PollFrame {
+                session,
+                poll_count,
+                ts: now,
+                values,
+            }));
+        }
         drop(guard);
         Ok(())
     }
@@ -620,9 +703,11 @@ impl Shared {
     }
 
     async fn drop_driver(&self) {
-        if let Some(mut d) = self.driver.lock().await.take() {
+        let mut guard = self.driver.lock().await;
+        if let Some(mut d) = guard.take() {
             d.close().await;
         }
+        self.end_session();
     }
 
     async fn lose_link(&self, last_error: &mut Option<String>, error: PlcError) {
@@ -663,6 +748,7 @@ async fn poll_loop(shared: Arc<Shared>) {
                 match protocol::connect(conn, &shared.sim).await {
                     Ok(d) => {
                         *guard = Some(d);
+                        shared.begin_session();
                         let message = if last_error.take().is_some() {
                             format!("重新连接成功 {target}")
                         } else {
@@ -724,6 +810,8 @@ impl PlcEngine {
             sim: Arc::new(Mutex::new(SimMemory::default())),
             logbook,
             sink,
+            observers: Mutex::new((0, Vec::new())),
+            session: Mutex::new((0, false)),
         };
         Self {
             shared: Arc::new(shared),
@@ -746,6 +834,26 @@ impl PlcEngine {
 
     pub fn logbook(&self) -> &Arc<Logbook> {
         &self.shared.logbook
+    }
+
+    /// 注册轮询观察者：此后每次轮询（含 [`poll_now`](Self::poll_now)）读完、发布到缓存并计数之后，
+    /// 在放开驱动锁之前收到 [`Observation::Poll`]；连接结束时收到 [`Observation::LinkDown`]。
+    /// 观察者按轮询的先后收到通知，与写入串行，不会错过任何一轮。
+    pub fn add_observer(&self, observer: Observer) -> ObserverId {
+        let mut slot = self.shared.observers.lock().unwrap();
+        slot.0 += 1;
+        let id = ObserverId(slot.0);
+        slot.1.push((id, observer));
+        id
+    }
+
+    pub fn remove_observer(&self, id: ObserverId) {
+        self.shared
+            .observers
+            .lock()
+            .unwrap()
+            .1
+            .retain(|(i, _)| *i != id);
     }
 
     pub fn is_running(&self) -> bool {

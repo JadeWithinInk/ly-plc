@@ -156,7 +156,7 @@ signals:
 
 - `type` 与点位配置的 `dataType` 取值相同。
 - `writer` 只能是 `plc` 或 `pc`，**每个信号有且只有一个写入方**。生成的点位配置中，`writer: plc` 的信号是只读点位，`writer: pc` 的是读写点位。
-- `enum` 只用于整数类型，键可以是单个值或闭区间 `a..=b`，名字是标识符。旁观和日志记录时，值会显示成名字（`resultCode=ng(12)`）。
+- `enum` 只用于整数类型，键可以是单个值或闭区间 `a..=b`，名字是标识符。工具层输出值时同时给出名字（`plc_read` 的 `name` 字段，`plc_trace` 里写成 `resultCode 0(none) → 12(ng)`）。
 - `none` 表示"空"的取值。序号类信号用它区分"没有请求"。`range` 是整数闭区间。
 - `string` / `smartString` / `bytes` 必须写 `len`，并与地址里的长度一致。
 - 生成点位用到的字段：`label`（点位名称，缺省为信号名）、`description`、`wordOrder`、`poll`（缺省 `true`）、`log`（是否记录值变化，缺省时心跳信号为 `false`，其余为 `true`）。另有 `unit` 只作说明。
@@ -189,7 +189,7 @@ signals:
 
 ### 5.4 通道模式
 
-一共五种模式。P1 只解析和检查；P2 起每种在 `ly-plc-contract` 里实现一次状态机，同时支持三个角色：发起方、应答方、旁观者。
+一共五种模式。P1 只解析和检查；P2 实现了旁观者（`ly-plc-contract` 的 `monitor`，见第 6 节）；P3 起实现发起方和应答方。
 
 #### `request`：带序号的请求/应答（推荐的默认握手）
 
@@ -307,7 +307,7 @@ P1 已实现（`Contract::check`，结果分错误和警告，带出错位置如
 - 最后用生成的点位配置跑一遍 `PlcConfig::validate`（PDU 容量、轮询周期等）。
 
 计划中：
-- 不允许脉冲信号（需要在约定里标出信号是电平还是脉冲，P2 起结合旁观实现）。
+- 不允许脉冲信号（需要在约定里标出信号是电平还是脉冲，P3 起结合扮演角色实现）。
 - 和 lock 文件一致；不兼容的变更必须提升 `version`（P4）。
 
 ### 5.7 生成的产物
@@ -365,14 +365,22 @@ part:
 | 扮演上位机 | `PlcEngine` 加上通道的发起方或应答方状态机 | PLCSIM Advanced 或真机 | 验证 PLC 程序；下载程序后验收 |
 | 旁观 | 不写入，只读 | 真实双方 | 现场运行时对照约定，指出是哪一步出错 |
 
-**交互记录：** 引擎在旁观或参与时，把每次 `request` 交互单独记成一条记录，写入日志库新增的 `transactions` 表：
-- 通道、序号、连接轮次；
-- 各阶段时间戳：发布、确认收到、电平回落、开始应答、ack；
-- 结果：完成 / 超时 / 丢失 / 被跳过 / 违反约束；
-- 请求和应答字段的值；
-- 关联 ID。
+**交互记录：** 引擎在旁观或参与时，把每次 `request` 交互单独记成一条记录，写入日志库的 `plc_transaction` 表（P2 已实现旁观）：
+- 通道、序号、连接轮次（`session`）；
+- 各阶段时间戳：`published`（首次读到新序号）、`accepted`（确认收到）、`activeRise`、`activeFall`、`ackCleared`（撞号后 ack 清成 `none`）、`acked`；
+- 结果（`monitor::outcome`）：`completed`、`violation`（回显了，但过程中违反约定）、`timeout`、`lost`、`skipped`、`interrupted`（链路中断或序号复位）；
+- 请求字段取发布时的值，应答字段取回显 ack 那一轮的值；
+- 关联上下文：宿主通过 `ContractWatch::set_correlation` 提供，如 `cycle_id`。
 
-排查问题时直接给出结论，例如：`part#1234：等待 resultSeq==1234 超时，resultSeq 停在 1233；inspecting 回落后 3.2s 内 PC 没有写入`。
+排查问题时直接给出结论，例如：`part#1234：等待 resultSeq==1234 超时（5.0s），resultSeq 停在 1233；inspecting 回落后 3.2s 内没有应答`。
+
+**旁观的实现**（`ly-plc-contract::monitor`）：
+- 引擎每轮轮询读完后，在持有驱动锁期间把本轮全部读数交给观察者（`PlcEngine::add_observer`），所以旁观者按轮询顺序看到每一轮，不会与写入交错；嵌在业务软件里时，看到的正是业务软件自己的那份读数。旁观者不读系统时钟，所有时间取轮询时间，超时也只在轮询时判断。
+- `request`：序号连续 `stableReads` 轮不变（连同请求字段）才算发布，只出现一轮的毛刺不算；处理中（上一轮和这一轮 `active` 都为 1）序号变化，上一件记 `lost`；没有应答就出现新序号，上一件记 `skipped`（`decline: forbidden` 时另记违反约定）；撞号且 `ackClear: onCollision` 时，ack 先清成 `none` 再回显才算应答。会标记：电平回落前应答（`respondAfter: activeFall`）、请求字段在发布后改变、ack 写成别的序号、递增序号跳号、确认收到超时、电平保持超过 `activeMax`、应答时约束不成立。超时结束之后才回显的，另记一条"超时之后才应答"日志。
+- 旁观开始（含重连后）时序号已发布但 ack 不等于它的，按进行中的交互接着看，记录里注明发布时间不准。
+- `heartbeat`：PLC 侧超过 `timeout` 不变、上位机侧超过 3 倍 `period`（至少 `period` 加两个轮询周期）不变即判为停止，恢复时再记一条。`version`：与 `contract.version` 不一致时记日志。`state`：不在枚举里的值、转换表之外的转换记日志。`hold`：P2 只在状态里报告当前值。
+- 约束连续两轮不成立才记日志（双方逐个字段写入，两次写入之间的一轮可能暂时不成立），恢复时再记一条；回显 ack 那一轮约束不成立，直接算这次交互违反约定。
+- 就绪：连着 PLC、写了的各侧版本一致、心跳都在变化；`MonitorStatus.reasons` 列出不就绪的原因。
 
 **ly-plc-sim** 合并 `tests/support` 的 S7 服务端和 gluesight production-simulator 里服务端部分的能力：
 - 记录读写请求；
@@ -416,37 +424,38 @@ gluesight 用手写的 JSON-RPC，lyFlow 用 rmcp，所以工具层不能绑定�
 pub struct ToolSpec { pub name: &'static str, pub description: &'static str, pub input_schema: Value, pub effect: Effect }
 pub enum Effect { ReadOnly, Writes { destructive: bool, idempotent: bool } }
 
-#[async_trait]
 pub trait PlcHost: Send + Sync {
     fn engine(&self) -> Arc<PlcEngine>;
-    fn contract(&self) -> Option<Arc<Contract>>;
-    fn target(&self) -> Target;                          // Sim | Bench | Live
-    fn correlation(&self) -> Option<Correlation>;        // 宿主当前的 cycle 上下文
-    async fn confirm(&self, action: &WriteAction) -> bool; // 由人在 AI 之外确认，例如弹窗
-    fn audit(&self, record: AuditRecord);
+    fn contract(&self) -> Option<Arc<Contract>> { None }
+    fn watch(&self) -> Option<Arc<ContractWatch>> { None }   // 旁观者：通道状态与交互记录
+    fn target(&self) -> Target;                              // Sim | Bench | Live
+    // P3 加入：async fn confirm(&self, action: &WriteAction) -> bool;（由人在 AI 之外确认，例如弹窗）、fn audit(...)
 }
 
-pub struct PlcTools<H: PlcHost> { /* host、policy */ }
+pub struct PlcTools<H: PlcHost> { /* host；P3 加 policy */ }
 impl<H: PlcHost> PlcTools<H> {
     pub fn specs(&self) -> Vec<ToolSpec>;
-    pub async fn call(&self, name: &str, args: Value, actor: Actor) -> ToolOutcome;
+    pub async fn call(&self, name: &str, args: Value, actor: &Actor) -> Result<ToolOutcome, ToolError>;
 }
 ```
 
+P2 已实现（`crates/ly-plc-tools`）。交互记录的关联上下文不经 `PlcHost`，由宿主调用 `ContractWatch::set_correlation` 提供。
+
 - `Effect` 沿用 lyFlow 的模型，映射成 MCP annotations（readOnlyHint、destructiveHint、idempotentHint）。
 - 参数结构统一使用 `deny_unknown_fields`，schema 由 schemars 生成。
-- 返回值是 JSON 文本，同时附带同一份 structuredContent。业务失败用 `isError: true` 加 `{error, kind, ...}` 表示，其中 `kind` 直接来自 `PlcError` 的分类；只有参数错误才返回协议级错误。
+- 返回值是 JSON 文本，同时附带同一份 structuredContent。业务失败用 `isError: true` 加 `{error, kind, ...}` 表示，其中 `kind` 来自 `PlcError` 的分类，或工具层自己的分类（`noContract`、`notFound`、`logbook`）；只有参数错误（含不存在的信号名）和未知工具才返回协议级错误（`ToolError`）。
+- 时间一律是 Unix 毫秒；`plc_trace` 的事件另带相对交互开始的偏移（`+1.234s`），窗口和日志另带 UTC 时间文本。
 
 ### 8.2 工具清单（控制在 10 个左右）
 
 | 工具 | 作用 | Effect |
 | --- | --- | --- |
-| `plc_status` | 连接状态、重拨统计、约定是否就绪（版本、心跳）、各通道当前状态 | 只读 |
-| `plc_contract` | 约定摘要：信号、枚举、通道、约束 | 只读 |
-| `plc_read` | 读信号或点位：可以读缓存，也可以 `now` 读最新值；枚举值同时给出名字 | 只读 |
-| `plc_trace` | 按时间窗口，或按 `通道#序号`，返回紧凑格式的时间线（值变化 + 阶段时间戳） | 只读 |
-| `plc_transactions` | 最近的交互记录及结果，可以按结果筛选，例如只看超时 | 只读 |
-| `plc_logs` | 日志库查询（复用 `LogQuery`） | 只读 |
+| `plc_status` | 连接状态、重拨统计、约定是否就绪（版本、心跳）、各通道当前状态 | 只读（P2） |
+| `plc_contract` | 约定摘要：信号、枚举、通道、约束 | 只读（P2） |
+| `plc_read` | 读信号或点位：可以读缓存，也可以 `now` 读最新值；枚举值同时给出名字 | 只读（P2） |
+| `plc_trace` | 按时间窗口，或按 `通道#序号`，返回紧凑格式的时间线（值变化、写入、阶段、连接与约定问题） | 只读（P2） |
+| `plc_transactions` | 最近的交互记录及结果，可以按通道、序号、关联上下文、结果筛选，例如只看超时 | 只读（P2） |
+| `plc_logs` | 日志库查询（对应 `LogQuery`，信号名可代替点位 ID） | 只读（P2） |
 | `plc_write` | 写约定之外的点位，或写不受通道管理的信号；受策略限制 | 写 |
 | `plc_call` | 以某个角色发起一次通道交互；只在 Sim 和 Bench 目标上开放 | 写 |
 | `plc_scenario_run` | 以指定方式运行场景，返回逐步结果 | 写 |
@@ -457,7 +466,7 @@ impl<H: PlcHost> PlcTools<H> {
 
 ### 8.3 嵌入方式
 
-- **rmcp 宿主**（ly-desktop-template、marksight，以及将来的 gluesight）：开启 `ly-plc-tools` 的 `rmcp` feature，把 `ToolSpec` 转成 rmcp 的 `Tool`，宿主在 `call_tool` 里把 `plc_` 前缀的调用分派给 `PlcTools::call`。
+- **rmcp 宿主**（ly-desktop-template、marksight，以及将来的 gluesight）：开启 `ly-plc-tools` 的 `rmcp` feature（尚未实现，第一个 rmcp 宿主接入时加），把 `ToolSpec` 转成 rmcp 的 `Tool`，宿主在 `call_tool` 里把 `plc_` 前缀的调用分派给 `PlcTools::call`。
 - **gluesight**：已确定逐步统一到 rmcp，之后走 rmcp 宿主这条路径。迁移完成前，可以先在现有的手写 server 里接入：`tools/list` 追加 `specs()`，`match name` 加一个 `plc_` 前缀的分支。这只是过渡做法，不需要为它单独设计。
 - **独立程序** `ly-plc-mcp`：通过 stdio 运行，自己创建 `PlcEngine`，`Target` 由命令行参数指定，**默认 `Live` 且只读**。
 
@@ -509,7 +518,7 @@ impl<H: PlcHost> PlcTools<H> {
 | --- | --- | --- |
 | P0 | workspace 改造；`AGENTS.md`；日志库加 `actor` 列 | 现有测试全部通过；对外 API 只新增 `actor` 相关内容（`LogEntry` / `LogQuery` 加字段属于破坏性变更，见 CHANGELOG 0.5.0） |
 | P1 | `ly-plc-contract`：解析、静态检查、显式地址与数据区偏移、点位配置生成器、约束表达式；写出 `contracts/gluesight-v9.yaml` | 生成的配置与 gluesight `s7_phase1_config` 完全一致（含改 DB 号） |
-| P2 | 通道状态机的旁观角色 + `transactions` 表；`ly-plc-tools` 的只读工具；嵌入 gluesight | AI 在 gluesight 里能查状态、看时间线、按 `part#n` 定位问题 |
+| P2 | 通道状态机的旁观角色 + `transactions` 表；`ly-plc-tools` 的只读工具；嵌入 gluesight | AI 在 gluesight 里能查状态、看时间线、按 `part#n` 定位问题。本仓库部分已完成（轮询观察者、`plc_transaction` 表、`monitor`、`ly-plc-tools`）；嵌入 gluesight 待在 gluesight 仓库进行 |
 | P3 | `ly-plc-sim`；发起方和应答方状态机；场景执行器；写类工具与安全策略 | 用场景扮演 PLC 测试 gluesight，覆盖丢件、撞号、断线、心跳停止 |
 | P4 | 自动布局与 lock 文件；SCL 生成；读取 CPU 状态和诊断；与工程适配器联调 | 从约定出发，在 PLCSIM Advanced 上完成导入 → 编译 → 下载 → 验收场景全部通过 |
 | P5（可选） | gluesight 改用通道运行时 API 替换 `handshake.rs` 里的握手逻辑 | 行为与协议 9 一致，现有测试通过 |

@@ -4,6 +4,7 @@
 mod check;
 pub mod expr;
 mod generate;
+pub mod monitor;
 mod schema;
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use std::path::Path;
 use ly_plc::PlcConfig;
 
 pub use check::{Diagnostic, Report, Severity};
+pub use monitor::{ContractWatch, Monitor, MonitorStatus};
 pub use schema::*;
 
 impl Contract {
@@ -37,6 +39,11 @@ impl Contract {
             return Err(report);
         }
         Ok(generate::plc_config(self))
+    }
+
+    /// 信号的完整地址：显式地址，或数据区加偏移（如 `DB4.DBD8`）。信号不存在或缺地址时为 `None`。
+    pub fn signal_address(&self, signal: &str) -> Option<String> {
+        check::signal_address(self, self.signals.get(signal)?)
     }
 
     /// 信号对应的点位 ID（按 `points.id` 模板）。

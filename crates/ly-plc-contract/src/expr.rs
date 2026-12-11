@@ -466,3 +466,23 @@ fn compare(op: CmpOp, a: Resolved, b: Resolved) -> Result<bool, String> {
         CmpOp::Ge => ord != Ordering::Less,
     })
 }
+
+/// 编译好的约束：原文与对照约定绑定后的表达式。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constraint {
+    pub text: String,
+    pub expr: Bound,
+}
+
+impl Constraint {
+    pub fn compile(text: &str, contract: &Contract) -> Result<Self, String> {
+        Ok(Self {
+            text: text.to_string(),
+            expr: bind(&parse(text)?, contract)?,
+        })
+    }
+
+    pub fn eval(&self, value_of: &dyn Fn(&str) -> Option<PlcValue>) -> Result<bool, String> {
+        self.expr.eval(value_of)
+    }
+}

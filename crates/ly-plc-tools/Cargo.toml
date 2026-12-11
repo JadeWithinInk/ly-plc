@@ -1,0 +1,17 @@
+[package]
+name = "ly-plc-tools"
+version = "0.1.0"
+description = "与传输方式无关的 PLC 工具层：供宿主的 MCP server 嵌入"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ly-plc.workspace = true
+ly-plc-contract.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
