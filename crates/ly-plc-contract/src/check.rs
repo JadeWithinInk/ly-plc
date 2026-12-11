@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
 
+use ly_plc::protocol::Unit;
 use ly_plc::{resolve, DataType, Location, ProtocolKind};
 
 use crate::expr;
 use crate::schema::{
-    AcceptTrigger, AckClear, Channel, Contract, IntRange, RespondAfter, Side, Signal,
+    AcceptTrigger, AckClear, Channel, Contract, EnumNames, IntRange, Millis, RequestChannel,
+    RespondAfter, SeqStep, Side, Signal,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,27 +77,43 @@ pub(crate) fn int_bounds(t: DataType) -> Option<IntRange> {
     Some(IntRange { lo, hi })
 }
 
-fn is_ident(s: &str) -> bool {
+/// 信号、通道、枚举名：标识符，且不能是表达式关键字 `true` / `false`。
+pub(crate) fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(s, "true" | "false")
 }
 
-fn region_len(t: DataType, len: u32) -> Option<u32> {
+const NAME_RULE: &str = "只能包含字母、数字、下划线，不能以数字开头，也不能是 true / false";
+
+/// `len` 的取值范围与对应的区域字节数（S7：STRING 另含 2 字节头，200 SMART 字符串另含 1 字节）。
+fn sized(t: DataType) -> Option<(IntRange, u32)> {
     match t {
-        DataType::String => Some(len + 2),
-        DataType::SmartString => Some(len + 1),
-        DataType::Bytes => Some(len),
+        DataType::String => Some((IntRange { lo: 1, hi: 254 }, 2)),
+        DataType::SmartString => Some((IntRange { lo: 1, hi: 254 }, 1)),
+        DataType::Bytes => Some((IntRange { lo: 1, hi: 256 }, 0)),
         _ => None,
     }
+}
+
+/// 序号的有效取值：声明的 `range`（缺省为类型范围），去掉 `none`。
+fn seq_domain(s: &Signal) -> Option<IntRange> {
+    s.range.or(int_bounds(s.data_type))
+}
+
+struct Placed<'a> {
+    name: &'a str,
+    writer: Side,
+    loc: Location,
 }
 
 struct Checker<'a> {
     c: &'a Contract,
     report: Report,
-    locations: Vec<(&'a str, Location)>,
+    placed: Vec<Placed<'a>>,
     /// 被 request / heartbeat 通道占用的信号 → 占用它的通道。
     owned: HashMap<&'a str, &'a str>,
 }
@@ -116,6 +135,10 @@ impl<'a> Checker<'a> {
         self.push(Severity::Warning, at, message);
     }
 
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.c.connection.poll_interval_ms)
+    }
+
     fn contract(&mut self) {
         if self.c.interface.trim().is_empty() {
             self.error("interface", "接口名不能为空");
@@ -133,16 +156,16 @@ impl<'a> Checker<'a> {
         for (name, s) in c.signals.iter() {
             let at = format!("signals.{name}");
             if !is_ident(name) {
-                self.error(&at, "信号名只能包含字母、数字、下划线，且不能以数字开头");
+                self.error(&at, format!("信号名{NAME_RULE}"));
             }
             self.signal_values(&at, s);
             self.signal_location(&at, name, s);
         }
-        let locs = std::mem::take(&mut self.locations);
-        for (i, (a, la)) in locs.iter().enumerate() {
-            for (b, lb) in &locs[i + 1..] {
-                if overlaps(la, lb) {
-                    self.error(format!("signals.{b}"), format!("地址与信号「{a}」重叠"));
+        let placed = std::mem::take(&mut self.placed);
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                if let Some(problem) = conflict(a, b) {
+                    self.error(format!("signals.{}", b.name), problem);
                 }
             }
         }
@@ -150,13 +173,12 @@ impl<'a> Checker<'a> {
 
     fn signal_values(&mut self, at: &str, s: &Signal) {
         let bounds = int_bounds(s.data_type);
-        let sized = matches!(
-            s.data_type,
-            DataType::String | DataType::SmartString | DataType::Bytes
-        );
-        match (sized, s.len) {
-            (true, None) => self.error(at, "string / smartString / bytes 需要写 len"),
-            (false, Some(_)) => self.error(
+        match (sized(s.data_type), s.len) {
+            (Some(_), None) => self.error(at, "string / smartString / bytes 需要写 len"),
+            (Some((range, _)), Some(n)) if !range.contains(n as i64) => {
+                self.error(format!("{at}.len"), format!("len 需在 {range} 之间"))
+            }
+            (None, Some(_)) => self.error(
                 format!("{at}.len"),
                 "只有 string / smartString / bytes 能写 len",
             ),
@@ -164,27 +186,9 @@ impl<'a> Checker<'a> {
         }
         if let Some(names) = &s.enum_names {
             let at = format!("{at}.enum");
-            if bounds.is_none() {
-                self.error(&at, "只有整数类型能写枚举");
-            }
-            let b = bounds.unwrap_or(IntRange {
-                lo: i64::MIN,
-                hi: i64::MAX,
-            });
-            for (i, (r, n)) in names.0.iter().enumerate() {
-                if r.lo > r.hi {
-                    self.error(&at, format!("区间 {r} 下限大于上限"));
-                } else if !(b.contains(r.lo) && b.contains(r.hi)) {
-                    self.error(&at, format!("取值 {r} 超出类型范围 {b}"));
-                }
-                if !is_ident(n) {
-                    self.error(&at, format!("枚举名「{n}」只能包含字母、数字、下划线"));
-                }
-                for (r2, _) in &names.0[..i] {
-                    if r.overlaps(r2) {
-                        self.error(&at, format!("取值 {r} 与 {r2} 重叠"));
-                    }
-                }
+            match bounds {
+                None => self.error(&at, "只有整数类型能写枚举"),
+                Some(b) => self.enum_names(&at, b, names),
             }
         }
         if let Some(r) = s.range {
@@ -204,6 +208,27 @@ impl<'a> Checker<'a> {
                     self.error(format!("{at}.none"), format!("超出类型范围 {b}"))
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn enum_names(&mut self, at: &str, b: IntRange, names: &EnumNames) {
+        if names.0.is_empty() {
+            self.error(at, "枚举至少要有一个取值");
+        }
+        for (i, (r, n)) in names.0.iter().enumerate() {
+            if r.lo > r.hi {
+                self.error(at, format!("区间 {r} 下限大于上限"));
+            } else if !(b.contains(r.lo) && b.contains(r.hi)) {
+                self.error(at, format!("取值 {r} 超出类型范围 {b}"));
+            }
+            if !is_ident(n) {
+                self.error(at, format!("枚举名「{n}」{NAME_RULE}"));
+            }
+            for (r2, _) in &names.0[..i] {
+                if r.overlaps(r2) {
+                    self.error(at, format!("取值 {r} 与 {r2} 重叠"));
+                }
             }
         }
     }
@@ -243,15 +268,19 @@ impl<'a> Checker<'a> {
         if s.writer == Side::Pc && !loc.writable {
             self.error(at, format!("由 PC 写，但地址「{address}」所在区域只读"));
         }
-        if let Some(expected) = s.len.and_then(|n| region_len(s.data_type, n)) {
-            if loc.len != expected {
+        if let (Some((range, header)), Some(n)) = (sized(s.data_type), s.len) {
+            if range.contains(n as i64) && loc.len != n + header {
                 self.error(
                     format!("{at}.len"),
                     format!("len 与地址「{address}」不一致"),
                 );
             }
         }
-        self.locations.push((name, loc));
+        self.placed.push(Placed {
+            name,
+            writer: s.writer,
+            loc,
+        });
     }
 
     fn signal(&mut self, at: &str, name: &str) -> Option<&'a Signal> {
@@ -262,6 +291,7 @@ impl<'a> Checker<'a> {
         found
     }
 
+    /// 通道用到的信号：必须存在、由 `side` 写、参与轮询（旁观者依赖周期读数）。
     fn writer_is(&mut self, at: &str, name: &str, side: Side) -> Option<&'a Signal> {
         let s = self.signal(at, name)?;
         if s.writer != side {
@@ -269,6 +299,9 @@ impl<'a> Checker<'a> {
                 at,
                 format!("信号「{name}」由 {} 写，这里需要由 {side} 写", s.writer),
             );
+        }
+        if !s.poll {
+            self.error(at, format!("信号「{name}」被通道使用，不能设 poll: false"));
         }
         Some(s)
     }
@@ -289,13 +322,20 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn positive(&mut self, at: &str, what: &str, d: Option<Millis>) {
+        if d.is_some_and(|d| d.0.is_zero()) {
+            self.error(at, format!("{what} 必须大于 0"));
+        }
+    }
+
     fn channels(&mut self) {
         let c = self.c;
         let mut pc_beats = 0;
+        let mut holds = Vec::new();
         for (name, ch) in c.channels.iter() {
             let at = format!("channels.{name}");
             if !is_ident(name) {
-                self.error(&at, "通道名只能包含字母、数字、下划线，且不能以数字开头");
+                self.error(&at, format!("通道名{NAME_RULE}"));
             }
             match ch {
                 Channel::Request(r) => self.request(&at, name, r),
@@ -308,8 +348,8 @@ impl<'a> Checker<'a> {
                         if let Some(s) = self.writer_is(&at, &b.signal, Side::Plc) {
                             self.integer(&at, &b.signal, s);
                         }
-                        if b.timeout.0.is_zero() {
-                            self.error(&at, "timeout 必须大于 0");
+                        if b.timeout.0 <= self.poll_interval() {
+                            self.error(&at, "timeout 必须大于轮询周期，否则来不及读到变化");
                         }
                         self.own(&at, name, &b.signal);
                     }
@@ -319,8 +359,11 @@ impl<'a> Checker<'a> {
                         if let Some(s) = self.writer_is(&at, &b.signal, Side::Pc) {
                             self.integer(&at, &b.signal, s);
                         }
-                        if b.period.0.is_zero() {
-                            self.error(&at, "period 必须大于 0");
+                        if b.period.0 < self.poll_interval() {
+                            self.error(
+                                &at,
+                                "period 不能小于轮询周期（引擎在每轮轮询时才检查是否翻转）",
+                            );
                         }
                         self.own(&at, name, &b.signal);
                     }
@@ -332,15 +375,16 @@ impl<'a> Checker<'a> {
                     for (side, signal) in [(Side::Plc, &v.plc), (Side::Pc, &v.pc)] {
                         let Some(signal) = signal else { continue };
                         let at = format!("{at}.{side}");
-                        if let Some(s) = self.writer_is(&at, signal, side) {
-                            match int_bounds(s.data_type) {
-                                Some(b) if !b.contains(c.version) => self.error(
-                                    &at,
-                                    format!("版本号 {} 超出信号「{signal}」的类型范围", c.version),
-                                ),
-                                Some(_) => {}
-                                None => self.integer(&at, signal, s),
-                            }
+                        let Some(s) = self.writer_is(&at, signal, side) else {
+                            continue;
+                        };
+                        match seq_domain(s) {
+                            Some(b) if !b.contains(c.version) => self.error(
+                                &at,
+                                format!("版本号 {} 超出信号「{signal}」的取值范围 {b}", c.version),
+                            ),
+                            Some(_) => {}
+                            None => self.integer(&at, signal, s),
                         }
                     }
                 }
@@ -351,6 +395,7 @@ impl<'a> Checker<'a> {
                     for signal in &h.signals {
                         self.writer_is(&format!("{at}.signals"), signal, h.by);
                     }
+                    holds.push((at, &h.signals));
                 }
                 Channel::State(st) => {
                     let Some(s) = self.signal(&format!("{at}.signal"), &st.signal) else {
@@ -363,6 +408,12 @@ impl<'a> Checker<'a> {
                         );
                         continue;
                     };
+                    if !s.poll {
+                        self.error(
+                            format!("{at}.signal"),
+                            format!("信号「{}」被通道使用，不能设 poll: false", st.signal),
+                        );
+                    }
                     for (from, targets) in st.transitions.iter() {
                         for state in std::iter::once(from).chain(targets.iter().map(String::as_str))
                         {
@@ -380,9 +431,21 @@ impl<'a> Checker<'a> {
         if pc_beats > 1 {
             self.error("channels", "PC 侧心跳只能有一个（引擎只支持一个心跳点位）");
         }
+        // hold 会重写信号，不能碰 request / heartbeat 负责写的信号；与 version 共用、被 state 观察不受限。
+        for (at, signals) in holds {
+            for signal in signals {
+                if let Some(owner) = self.owned.get(signal.as_str()) {
+                    let owner = owner.to_string();
+                    self.error(
+                        format!("{at}.signals"),
+                        format!("信号「{signal}」由通道「{owner}」负责写，hold 不能重写它"),
+                    );
+                }
+            }
+        }
     }
 
-    fn request(&mut self, at: &str, name: &'a str, r: &'a crate::schema::RequestChannel) {
+    fn request(&mut self, at: &str, name: &'a str, r: &'a RequestChannel) {
         let init = r.initiator;
         let resp = init.other();
         let seq = self.writer_is(&format!("{at}.seq"), &r.seq, init);
@@ -392,11 +455,6 @@ impl<'a> Checker<'a> {
         }
         if let Some(s) = ack {
             self.integer(&format!("{at}.ack"), &r.ack, s);
-        }
-        if let (Some(s), Some(a)) = (seq, ack) {
-            if s.data_type != a.data_type {
-                self.error(format!("{at}.ack"), "ack 与 seq 的类型必须相同");
-            }
         }
         self.own(&format!("{at}.seq"), name, &r.seq);
         self.own(&format!("{at}.ack"), name, &r.ack);
@@ -430,28 +488,24 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        if let Some(accept_ack) = &r.accept_ack {
+        let accept_ack = r.accept_ack.as_ref().and_then(|a| {
             let at = format!("{at}.acceptAck");
-            if let (Some(s), Some(q)) = (self.writer_is(&at, accept_ack, resp), seq) {
-                if s.data_type != q.data_type {
-                    self.error(&at, "acceptAck 与 seq 的类型必须相同");
-                }
-            }
-            self.own(&at, name, accept_ack);
-        }
+            let s = self.writer_is(&at, a, resp);
+            self.own(&at, name, a);
+            s.map(|s| (a.as_str(), s))
+        });
         if r.stable_reads == 0 {
             self.error(format!("{at}.stableReads"), "至少为 1");
         }
         if let Some(s) = seq {
-            let at = format!("{at}.seqRule");
-            for (what, v) in [("start", r.seq_rule.start), ("wrapTo", r.seq_rule.wrap_to)] {
-                if int_bounds(s.data_type).is_some_and(|b| !b.contains(v))
-                    || s.range.is_some_and(|b| !b.contains(v))
-                {
-                    self.error(&at, format!("{what} = {v} 超出 seq 的取值范围"));
-                }
-                if s.none == Some(v) {
-                    self.error(&at, format!("{what} 不能等于 seq 的 none"));
+            self.seq_rule(&format!("{at}.seqRule"), r, s);
+            let echoes = [
+                Some(("ack", r.ack.as_str(), ack)),
+                accept_ack.map(|(n, s)| ("acceptAck", n, Some(s))),
+            ];
+            for (role, signal, echo) in echoes.into_iter().flatten() {
+                if let Some(e) = echo {
+                    self.echo(&format!("{at}.{role}"), role, signal, e, &r.seq, s);
                 }
             }
         }
@@ -461,30 +515,102 @@ impl<'a> Checker<'a> {
                 format!("onCollision 需要信号「{}」写明 none", r.ack),
             );
         }
-        if r.timeouts.response.is_none() {
+        let t = &r.timeouts;
+        self.positive(&format!("{at}.timeouts.response"), "response", t.response);
+        self.positive(
+            &format!("{at}.timeouts.activeMax"),
+            "activeMax",
+            t.active_max,
+        );
+        self.positive(&format!("{at}.timeouts.accept"), "accept", t.accept);
+        if t.response.is_none() {
             self.warn(format!("{at}.timeouts.response"), "应答期限待定");
+        }
+    }
+
+    fn seq_rule(&mut self, at: &str, r: &RequestChannel, s: &Signal) {
+        let Some(domain) = seq_domain(s) else { return };
+        for (what, v) in [("start", r.seq_rule.start), ("wrapTo", r.seq_rule.wrap_to)] {
+            if !domain.contains(v) {
+                self.error(at, format!("{what} = {v} 超出 seq 的取值范围 {domain}"));
+            }
+            if s.none == Some(v) {
+                self.error(at, format!("{what} 不能等于 seq 的 none"));
+            }
+        }
+        if r.seq_rule.step == SeqStep::Increment {
+            let lo = r.seq_rule.start.min(r.seq_rule.wrap_to);
+            if s.none.is_some_and(|n| lo <= n && n <= domain.hi) {
+                self.error(
+                    at,
+                    format!(
+                        "递增会经过 seq 的 none（{}），把 none 放到 {lo}..={} 之外",
+                        s.none.unwrap(),
+                        domain.hi
+                    ),
+                );
+            }
+        }
+    }
+
+    /// 回显序号的信号（ack / acceptAck）：类型与 seq 相同，范围能装下全部有效序号，`none` 不是有效序号。
+    fn echo(&mut self, at: &str, role: &str, name: &str, e: &Signal, seq_name: &str, seq: &Signal) {
+        if e.data_type != seq.data_type {
+            self.error(at, format!("{role} 与 seq 的类型必须相同"));
+            return;
+        }
+        let (Some(domain), Some(echo_domain)) = (seq_domain(seq), seq_domain(e)) else {
+            return;
+        };
+        if !(echo_domain.contains(domain.lo) && echo_domain.contains(domain.hi)) {
+            self.error(
+                at,
+                format!("信号「{name}」的取值范围 {echo_domain} 装不下「{seq_name}」的全部序号 {domain}"),
+            );
+        }
+        if let Some(n) = e.none {
+            if domain.contains(n) && seq.none != Some(n) {
+                self.error(
+                    at,
+                    format!("信号「{name}」的 none（{n}）也是有效序号，清除后无法与应答区分"),
+                );
+            }
         }
     }
 
     fn constraints(&mut self) {
         for (i, text) in self.c.constraints.iter().enumerate() {
             let at = format!("constraints[{i}]");
-            match expr::parse(text).and_then(|e| expr::bind(&e, self.c)) {
-                Ok(_) => {}
-                Err(e) => self.error(at, format!("「{text}」：{e}")),
+            if let Err(e) = expr::parse(text).and_then(|e| expr::bind(&e, self.c)) {
+                self.error(at, format!("「{text}」：{e}"));
             }
         }
     }
 }
 
-fn overlaps(a: &Location, b: &Location) -> bool {
-    if a.area != b.area {
-        return false;
+/// 两个信号的地址冲突：区域重叠（同一字节的不同 S7 位不算）；或在 Modbus / MC 的同一个字里由不同写入方各写一位——
+/// 写位要读出整个字再写回，会覆盖对方在两步之间的更新。
+fn conflict(a: &Placed, b: &Placed) -> Option<String> {
+    let (la, lb) = (&a.loc, &b.loc);
+    if la.area != lb.area {
+        return None;
     }
-    let bytes = a.start < b.start + b.len.max(1) && b.start < a.start + a.len.max(1);
-    match (a.bit, b.bit) {
-        (Some(x), Some(y)) => a.start == b.start && x == y,
-        _ => bytes,
+    let bytes = la.start < lb.start + lb.len.max(1) && lb.start < la.start + la.len.max(1);
+    match (la.bit, lb.bit) {
+        (Some(x), Some(y)) if la.start == lb.start && x == y => {
+            Some(format!("地址与信号「{}」重叠", a.name))
+        }
+        (Some(_), Some(_))
+            if la.start == lb.start && la.area.unit == Unit::Word && a.writer != b.writer =>
+        {
+            Some(format!(
+                "与信号「{}」在同一个字里由不同写入方写位，写位会读改写整个字，可能覆盖对方的更新",
+                a.name
+            ))
+        }
+        (Some(_), Some(_)) => None,
+        _ if bytes => Some(format!("地址与信号「{}」重叠", a.name)),
+        _ => None,
     }
 }
 
@@ -502,7 +628,7 @@ pub(crate) fn check(c: &Contract) -> Report {
     let mut k = Checker {
         c,
         report: Report::default(),
-        locations: Vec::new(),
+        placed: Vec::new(),
         owned: HashMap::new(),
     };
     k.contract();

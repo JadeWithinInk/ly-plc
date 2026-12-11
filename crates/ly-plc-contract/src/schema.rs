@@ -14,7 +14,8 @@ pub struct Contract {
     pub version: i64,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    /// 缺省的部署参数，格式与点位配置的 `connection` 相同；未知字段报错。
+    #[serde(default, deserialize_with = "strict_connection")]
     pub connection: ConnectionConfig,
     #[serde(default)]
     pub layout: Layout,
@@ -558,13 +559,16 @@ impl Millis {
         let n: u64 = num
             .parse()
             .map_err(|_| format!("无法识别的时长「{text}」"))?;
-        let ms = match unit.trim() {
-            "" | "ms" => n,
-            "s" => n * 1_000,
-            "min" => n * 60_000,
-            "h" => n * 3_600_000,
+        let scale: u64 = match unit.trim() {
+            "" | "ms" => 1,
+            "s" => 1_000,
+            "min" => 60_000,
+            "h" => 3_600_000,
             _ => return Err(format!("无法识别的时长单位「{unit}」，可用 ms、s、min、h")),
         };
+        let ms = n
+            .checked_mul(scale)
+            .ok_or_else(|| format!("时长「{text}」过大"))?;
         Ok(Millis(Duration::from_millis(ms)))
     }
 }
@@ -591,4 +595,29 @@ impl<'de> Deserialize<'de> for Millis {
         }
         d.deserialize_any(V)
     }
+}
+
+/// 反序列化 `connection`，并拒绝 [`ConnectionConfig`] 及其子配置里没有的字段（核心库读 JSON 时忽略未知字段，
+/// 约定里写错键名应当报错）。
+fn strict_connection<'de, D: Deserializer<'de>>(d: D) -> Result<ConnectionConfig, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let known = serde_json::to_value(ConnectionConfig::default()).map_err(de::Error::custom)?;
+    if let Some(path) = unknown_key(&value, &known, "connection") {
+        return Err(de::Error::custom(format!("{path} 不是已知字段")));
+    }
+    serde_json::from_value(value).map_err(de::Error::custom)
+}
+
+fn unknown_key(value: &serde_json::Value, known: &serde_json::Value, path: &str) -> Option<String> {
+    let (serde_json::Value::Object(given), serde_json::Value::Object(known)) = (value, known)
+    else {
+        return None;
+    };
+    given.iter().find_map(|(key, sub)| {
+        let path = format!("{path}.{key}");
+        match known.get(key) {
+            None => Some(path),
+            Some(k) => unknown_key(sub, k, &path),
+        }
+    })
 }

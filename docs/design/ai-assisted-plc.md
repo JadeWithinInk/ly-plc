@@ -191,7 +191,9 @@ signals:
 
 一共五种模式。P1 只解析和检查；P2 起每种在 `ly-plc-contract` 里实现一次状态机，同时支持三个角色：发起方、应答方、旁观者。
 
-#### `request`：带序号的请求/应答（默认）
+#### `request`：带序号的请求/应答（推荐的默认握手）
+
+每个通道都必须写 `pattern`，没有缺省模式；新设计的交互优先用 `request`。
 
 **最简形式**（新设计推荐的写法）：
 
@@ -212,22 +214,24 @@ inspect:
 | --- | --- | --- |
 | `initiator` | `plc` 或 `pc` | 必填 |
 | `seq` | 发起方写的序号信号，整数类型 | 必填 |
-| `seqRule` | `{ start: 1, wrapTo: 1, step: any \| increment }`；`any` 表示只看是否变化，不要求递增。`start`、`wrapTo` 须在 seq 的取值范围内，且不等于 `none` | `any` |
+| `seqRule` | `{ start: 1, wrapTo: 1, step: any \| increment }`；`any` 表示只看是否变化，不要求递增。`start`、`wrapTo` 须在 seq 的取值范围（`range`，缺省为类型范围）内，且不等于 `none`；`increment` 时 `none` 不能落在递增经过的区间里 | `any` |
 | `request` | 请求字段，由发起方写，必须写在 `seq` 之前（旁观时按时间戳校验） | `[]` |
 | `active` | 可选的"处理中"电平信号（bool），由发起方写，在 `seq` 之后置 1 | 无 |
 | `accept` | 何时算"已收到"：`seqChange`、`activeRise`，或两者任一（`seqChange \| activeRise`） | 有 `active` 时为后者，否则为前者 |
 | `stableReads` | 连续几次轮询内容一致才确认收到（去抖，属于读取策略），至少 1 | 1 |
-| `acceptAck` | 可选，应答方回写"已收到"所用的信号，类型同 seq | 无 |
+| `acceptAck` | 可选，应答方回写"已收到"所用的信号，规则同 `ack` | 无 |
 | `respondAfter` | `accept`（收到就可以应答），或 `activeFall`（必须等电平回落） | `accept` |
 | `response` | 应答字段，由应答方写，必须写在 `ack` 之前 | `[]` |
-| `ack` | 应答方写的回显序号信号，类型同 seq | 必填 |
+| `ack` | 应答方写的回显序号信号：类型同 seq，取值范围能装下全部有效序号，`none` 不能是有效序号（否则清除后与应答无法区分） | 必填 |
 | `ackClear` | `none`，或 `onCollision`：新请求到达时 ack 恰好等于新序号，应答方先把 ack 写成 `none`（ack 信号必须写 `none`） | `none` |
 | `onSeqChangeWhileActive` | `lost`：处理中序号变化，本次记为丢失，不应答 | `lost` |
 | `verifyWrites` | 应答方每次写入后读回确认（对应 `write_point_verified` 或 `poll_now`） | `false` |
-| `timeouts` | `{ response: 应答期限, activeMax: 电平保持上限, accept: 确认收到的期限 }`；`response` 未写或为 `~` 时报"待定"警告；`activeMax` 需要 `active` | 无 |
+| `timeouts` | `{ response: 应答期限, activeMax: 电平保持上限, accept: 确认收到的期限 }`；都必须大于 0；`response` 未写或为 `~` 时报"待定"警告；`activeMax` 需要 `active` | 无 |
 | `decline` | `allowed`：应答方可以不应答（不就绪时跳过），由发起方超时处理；或 `forbidden` | `allowed` |
 
-时长写成毫秒整数，或带单位 `ms` / `s` / `min` / `h` 的字符串。
+时长写成毫秒整数，或带单位 `ms` / `s` / `min` / `h` 的字符串；换算成毫秒溢出时报解析错误。
+
+通道用到的信号（包括 `state` 观察的信号）都必须参与轮询（不能 `poll: false`），旁观者靠周期读数判断。
 
 #### `heartbeat`：双方各自维护的心跳计数
 
@@ -238,7 +242,7 @@ heartbeat:
   pc:  { signal: pcHeartbeat, period: 500ms }   # 生成点位配置的 heartbeat，由引擎翻转
 ```
 
-两侧至少写一侧，信号为整数类型。整个约定最多一个 PC 侧心跳（引擎只支持一个心跳点位）。
+两侧至少写一侧，信号为整数类型。整个约定最多一个 PC 侧心跳（引擎只支持一个心跳点位）。引擎在每轮轮询时才检查是否该翻转，所以 `period` 不能小于轮询周期；PLC 侧的 `timeout` 必须大于轮询周期。
 
 #### `version`：接口版本校验
 
@@ -246,7 +250,7 @@ heartbeat:
 version: { pattern: version, plc: plcVersion, pc: pcVersion }
 ```
 
-双方各自写一个版本号，信号为整数类型且能装下 `version`。连接后校验 `plc == pc == contract.version`，不一致时整个约定进入"未就绪"状态。
+双方各自写一个版本号，也可以只写一侧（只校验那一侧）。信号为整数类型，`version` 要在信号的 `range`（缺省为类型范围）内。连接后校验写了的各侧都等于 `contract.version`，不一致时整个约定进入"未就绪"状态。
 
 #### `hold`：常驻输出
 
@@ -254,7 +258,7 @@ version: { pattern: version, plc: plcVersion, pc: pcVersion }
 mode: { pattern: hold, by: pc, signals: [pcVersion, pcMode] }
 ```
 
-由 `by` 一方（缺省 `pc`）持续保持这些信号。发现被改动（比如 PLC 重启后被清零）就重写，并对重写日志限频。
+由 `by` 一方（缺省 `pc`）持续保持这些信号。发现被改动（比如 PLC 重启后被清零）就重写，并对重写日志限频。`hold` 不能包含 `request` / `heartbeat` 负责写的信号（会覆盖应答序号或心跳）；与 `version` 共用信号可以，协议 9 的 `pcVersion` 就是这样。
 
 #### `state`：枚举状态字
 
@@ -262,14 +266,16 @@ mode: { pattern: hold, by: pc, signals: [pcVersion, pcMode] }
 status: { pattern: state, signal: plcState, transitions: { idle: [running], running: [idle, fault], fault: [idle] } }
 ```
 
-信号必须有枚举，转换表里只能用它的枚举名。旁观时出现非法转换会被标记出来。
+信号必须有至少一个枚举值，转换表里只能用它的枚举名。`state` 只观察，不占用信号。旁观时出现非法转换会被标记出来。
 
 ### 5.5 约束表达式
 
 用于跨字段的校验和写入前置条件，只支持很小的一套语法（自己实现，没有引入表达式库）：
-- 比较：`== != < <= > >=`；
-- 逻辑：`&& || !` 和括号；
-- 操作数：信号名、枚举名、数字（可带负号）、字符串（单引号或双引号）、`true` / `false`。
+- 比较：`== != < <= > >=`；逻辑：`&& || !`；括号。
+- 优先级从高到低：比较、`!`、`&&`、`||`。`!` 作用于其后的整个比较：`!seq == 1` 即 `!(seq == 1)`。
+- 操作数：信号名、枚举名、`true` / `false`、整数（`-3`，超出 i64 报错）、小数（`0.5`、`-1.25`，小数点两侧都要有数字，不支持 `.5`、`1.`、指数）、字符串（单引号或双引号括起，不支持转义，所以不能同时含两种引号）。
+- `!` 与括号的嵌套不超过 32 层。
+- `true`、`false` 是关键字，不能用作信号名或枚举名。
 
 不支持函数、变量赋值和循环。
 
@@ -280,16 +286,22 @@ constraints:
 
 名字先当信号名。与带枚举的信号比较时，不是信号名的名字当作对面信号的枚举名（落在该名字的任一区间内即相等）；同时是两者时报歧义。枚举名和布尔值只能用 `==` / `!=`；两侧类型必须一致；bool 信号可以单独作为条件。
 
+求值：整数之间按精确值比较，整数与小数按浮点比较；信号读数的类型与信号类型不符（比如整数信号读到小数、读到 NaN）时返回错误，不会当作条件成立或不成立。
+
 用在三个地方：旁观时逐条校验、扮演角色时拒绝发出违规写入、安全策略的前置条件（第 9 节）。
 
 ### 5.6 静态检查
 
 P1 已实现（`Contract::check`，结果分错误和警告，带出错位置如 `channels.part.ack`）：
-- 信号名、通道名是标识符；`points.id` 模板包含 `{signal}`。
+- 信号名、通道名、枚举名是标识符且不是 `true` / `false`；`points.id` 模板包含 `{signal}`。
+- 解析阶段：未知字段（包括 `connection` 及其子配置里写错的键名）、重复的键、无法识别的时长直接报错。
 - 每个信号有地址（`address` 与 `offset` 二选一）；地址能被协议解析；PC 写的信号所在区域可写；`len` 与地址一致。
-- 地址不重叠（同一字节里的不同位不算重叠）。
+- 地址不重叠（同一字节里的不同 S7 位不算重叠）；Modbus / MC 的同一个字里，不同写入方各写一位也算冲突（写位要读改写整个字，会覆盖对方在两步之间的更新）。
+- `len` 在类型允许的范围内（STRING 1–254，bytes 1–256）。
 - `enum`、`range`、`none` 只用于整数类型且在类型范围内；枚举区间不重叠。
-- 通道引用的信号存在，读写方向与信号的 `writer` 一致，类型符合模式要求；`seq`、`ack`、`active`、请求和应答字段、心跳信号只能属于一个通道。
+- 通道引用的信号存在、参与轮询，读写方向与信号的 `writer` 一致，类型符合模式要求；`seq`、`ack`、`active`、请求和应答字段、心跳信号只能属于一个通道，`hold` 不能重写它们。
+- 序号与哨兵：`ack` / `acceptAck` 的范围装得下全部有效序号，它们的 `none` 不是有效序号；递增序号不经过 `none`。
+- 时序：各时长大于 0；心跳与轮询周期的关系（见 5.4）。
 - 各模式参数之间的依赖（见 5.4）。
 - 约束表达式能解析，引用的信号和枚举名存在，类型一致。
 - 最后用生成的点位配置跑一遍 `PlcConfig::validate`（PDU 容量、轮询周期等）。

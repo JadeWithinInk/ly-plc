@@ -7,7 +7,7 @@ version: 3
 connection: { protocol: s7, host: 127.0.0.1, port: 102 }
 layout: { plc: { db: 10 }, pc: { db: 20 } }
 signals:
-  reqSeq:  { type: u16, writer: plc, offset: DBW0 }
+  reqSeq:  { type: u16, writer: plc, offset: DBW0, none: 0 }
   recipe:  { type: u16, writer: plc, offset: DBW2 }
   busy:    { type: bool, writer: plc, offset: DBX4.0 }
   ackSeq:  { type: u16, writer: pc, offset: DBW0, none: 0 }
@@ -103,7 +103,10 @@ fn active_options_require_an_active_signal() {
 fn ack_clear_needs_the_none_value() {
     let e = errors(&with(&[
         ("ack: ackSeq", "ack: ackSeq\n    ackClear: onCollision"),
-        ("offset: DBW0, none: 0", "offset: DBW0"),
+        (
+            "ackSeq:  { type: u16, writer: pc, offset: DBW0, none: 0 }",
+            "ackSeq:  { type: u16, writer: pc, offset: DBW0 }",
+        ),
     ]));
     assert!(has(&e, "channels.inspect.ackClear", "none"), "{e:?}");
 }
@@ -119,7 +122,7 @@ fn seq_rule_stays_inside_the_seq_range() {
         "{e:?}"
     );
     let e = errors(&with(&[(
-        "reqSeq:  { type: u16, writer: plc, offset: DBW0 }",
+        "reqSeq:  { type: u16, writer: plc, offset: DBW0, none: 0 }",
         "reqSeq:  { type: u16, writer: plc, offset: DBW0, none: 1 }",
     )]));
     assert!(has(&e, "channels.inspect.seqRule", "none"), "{e:?}");
