@@ -466,3 +466,53 @@ fn compare(op: CmpOp, a: Resolved, b: Resolved) -> Result<bool, String> {
         CmpOp::Ge => ord != Ordering::Less,
     })
 }
+
+/// 编译好的约束：原文与对照约定绑定后的表达式。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constraint {
+    pub text: String,
+    pub expr: Bound,
+}
+
+impl Constraint {
+    pub fn compile(text: &str, contract: &Contract) -> Result<Self, String> {
+        Ok(Self {
+            text: text.to_string(),
+            expr: bind(&parse(text)?, contract)?,
+        })
+    }
+
+    pub fn eval(&self, value_of: &dyn Fn(&str) -> Option<PlcValue>) -> Result<bool, String> {
+        self.expr.eval(value_of)
+    }
+}
+
+impl Bound {
+    /// 表达式引用的信号名（可能重复）。
+    pub fn signals(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.collect_signals(&mut out);
+        out
+    }
+
+    fn collect_signals<'a>(&'a self, out: &mut Vec<&'a str>) {
+        let term = |t: &'a Term, out: &mut Vec<&'a str>| {
+            if let Term::Signal(name, _) = t {
+                out.push(name.as_str());
+            }
+        };
+        match self {
+            Bound::Or(items) | Bound::And(items) => {
+                for b in items {
+                    b.collect_signals(out);
+                }
+            }
+            Bound::Not(inner) => inner.collect_signals(out),
+            Bound::Cmp(_, a, b) => {
+                term(a, out);
+                term(b, out);
+            }
+            Bound::Truth(t) => term(t, out),
+        }
+    }
+}

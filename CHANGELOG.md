@@ -6,6 +6,14 @@
 
 - `PlcEngine::with_actor(Actor)` 返回 `ActorScope`，提供 `write_point` / `write_point_verified`，经它写入的日志（含读回不一致的警告）带操作来源 `actor`：`app`、`user`、`agent:<客户端>`。直接调用 `PlcEngine` 上的方法不带。
 - `LogQuery.actor` 按操作来源精确查询，`agent` 匹配全部 AI 客户端（`agent:` 开头，区分大小写）。
+- 轮询观察者：`PlcEngine::add_observer` / `remove_observer`，每轮轮询（含 `poll_now`）读完后在持有驱动锁期间收到 `Observation::Poll(PollFrame)`（本轮全部读数、连接轮次 `session`、`poll_count`），连接结束时收到一次 `Observation::LinkDown`。观察者 panic 时被摘下并记一条错误日志，轮询照常进行。
+- 交互记录：日志库新增 `plc_transaction` 表，`Logbook::record_transaction(TransactionRecord)` 写入、`query_transactions(&TransactionQuery)` 按时间、通道、序号、关联上下文、结果查询。与日志共用写入线程、分开提交，一边写入失败不连累另一边。打开旧库时自动建表；保留天数同日志。
+- `Category::Contract`（`contract`）：对照接口约定发现的问题。
+
+### 行为变化
+
+- `disconnect()` 可以重复调用：上一次调用在等待驱动锁时被取消（任务已停、连接还在），再调用一次会把清理做完。此前第二次调用直接返回，状态停在已连接。
+- `apply_config` 换连接时在驱动锁内换配置并摘下旧连接，取消只会发生在改动之前或关闭旧连接时。
 
 ### 修复
 
@@ -15,6 +23,7 @@
 ### 破坏性变更
 
 - `LogEntry` 新增 `actor` 字段、`LogQuery` 新增 `actor` 字段：完整的结构体字面量需要补字段。日志库表 `plc_log` 新增 `actor` 列，打开旧库时自动补列，旧记录为空。
+- `Category` 新增变体 `Contract`：对它做穷举 `match` 的代码需要补分支。
 
 ### 其他
 

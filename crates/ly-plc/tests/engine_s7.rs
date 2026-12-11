@@ -7,7 +7,8 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use ly_plc::{
-    Access, Actor, DataType, EdgeMode, LinkState, LogQuery, PlcError, PlcValue, VerifyOptions,
+    Access, Actor, DataType, EdgeMode, LinkState, LogQuery, Observation, PlcError, PlcValue,
+    TransactionPhase, TransactionQuery, TransactionRecord, VerifyOptions,
 };
 use serde_json::json;
 use support::{config, point, rig, wait_until, Mode, Read, S7Server, AREA_DB};
@@ -998,6 +999,10 @@ fn logbook_from_older_versions_gains_the_missing_columns_on_open() {
             ("旧记录", context, None),
             "{version}"
         );
+        let transactions = logbook
+            .query_transactions(&ly_plc::TransactionQuery::default())
+            .unwrap();
+        assert_eq!(transactions.total, 0, "{version}");
         drop(logbook);
         let _ = std::fs::remove_file(&db);
     }
@@ -1032,5 +1037,314 @@ fn concurrent_opens_upgrade_an_old_logbook_once() {
     for h in handles {
         h.join().unwrap().unwrap();
     }
+    let _ = std::fs::remove_file(&db);
+}
+
+// ---- 8. 轮询观察者与交互记录 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observers_see_every_poll_in_order_and_each_session_ending() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        20,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    let seen: Arc<std::sync::Mutex<Vec<Observation>>> = Arc::default();
+    let sink = seen.clone();
+    let id = rig.engine.add_observer(Arc::new(move |o: &Observation| {
+        sink.lock().unwrap().push(o.clone())
+    }));
+    rig.start().await;
+    server.set_db(1, 0, &[7]);
+    rig.engine.write_point("a", &json!(9)).await.unwrap();
+    rig.engine.poll_now().await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let Some(Observation::Poll(last)) = seen.last() else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(last.values["a"].value, Some(PlcValue::Int(9)));
+        assert_eq!(last.session, 1);
+        let counts: Vec<u64> = seen
+            .iter()
+            .filter_map(|o| match o {
+                Observation::Poll(f) => Some(f.poll_count),
+                _ => None,
+            })
+            .collect();
+        assert!(counts.windows(2).all(|w| w[1] == w[0] + 1), "{counts:?}");
+    }
+
+    server.kill_connections();
+    wait_until("second session", Duration::from_secs(3), || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|o| matches!(o, Observation::Poll(f) if f.session == 2))
+    })
+    .await;
+    {
+        let seen = seen.lock().unwrap();
+        let downs: Vec<u64> = seen
+            .iter()
+            .filter_map(|o| match o {
+                Observation::LinkDown { session, .. } => Some(*session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downs, vec![1]);
+        let first_of_two = seen
+            .iter()
+            .position(|o| matches!(o, Observation::Poll(f) if f.session == 2))
+            .unwrap();
+        let down = seen
+            .iter()
+            .position(|o| matches!(o, Observation::LinkDown { .. }))
+            .unwrap();
+        assert!(down < first_of_two);
+    }
+
+    rig.engine.remove_observer(id);
+    // 摘下时正在发出的那次通知可能仍会送达；之后开始的轮询不再通知。
+    rig.wait_polls(2).await;
+    let before = seen.lock().unwrap().len();
+    rig.wait_polls(2).await;
+    rig.engine.disconnect().await;
+    assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+fn link_downs(rig: &support::Rig) -> Arc<std::sync::Mutex<Vec<u64>>> {
+    let downs: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+    let sink = downs.clone();
+    rig.engine.add_observer(Arc::new(move |o: &Observation| {
+        if let Observation::LinkDown { session, .. } = o {
+            sink.lock().unwrap().push(*session);
+        }
+    }));
+    downs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_link_error_and_connection_switch_each_end_the_session_once() {
+    let server = S7Server::start().await;
+    let other = S7Server::start().await;
+    let points = vec![point("a", "DB1.DBB0", DataType::U8)];
+    let rig = rig(config(server.port, SLOW_POLL_MS, points.clone()));
+    let downs = link_downs(&rig);
+    rig.start().await;
+
+    server.set_mode(Mode::Stall);
+    assert!(rig.engine.read_now("a").await.unwrap_err().is_link());
+    assert_eq!(*downs.lock().unwrap(), vec![1]);
+    server.set_mode(Mode::Normal);
+    // 链路错误不改状态，要等轮询任务按掉线处理、重拨成功。
+    wait_until("reconnect", Duration::from_secs(5), || {
+        rig.engine.status().dials >= 2 && rig.engine.status().state == LinkState::Connected
+    })
+    .await;
+    assert_eq!(
+        *downs.lock().unwrap(),
+        vec![1],
+        "lose_link must not repeat it"
+    );
+
+    rig.engine
+        .apply_config(config(other.port, SLOW_POLL_MS, points))
+        .await
+        .unwrap();
+    assert_eq!(*downs.lock().unwrap(), vec![1, 2]);
+    rig.engine.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_cancelled_while_waiting_for_the_driver_can_be_finished_later() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        SLOW_POLL_MS,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    let downs = link_downs(&rig);
+    rig.start().await;
+    server.set_mode(Mode::Stall);
+    let engine = &rig.engine;
+    // read_now 卡在驱动锁里等应答，disconnect 排在锁后面时被取消。
+    tokio::select! {
+        _ = engine.read_now("a") => panic!("read should stall"),
+        _ = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), engine.disconnect()).await;
+        } => {}
+    }
+    assert!(!engine.is_running());
+    server.set_mode(Mode::Normal);
+    engine.disconnect().await;
+    assert_eq!(engine.status().state, LinkState::Disconnected);
+    assert_eq!(*downs.lock().unwrap(), vec![1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_observer_is_removed_and_polling_goes_on() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        20,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    rig.engine
+        .add_observer(Arc::new(|_: &Observation| panic!("observer bug")));
+    rig.start().await;
+    rig.wait_polls(3).await;
+    let errors = rig
+        .logbook
+        .query(&LogQuery {
+            keyword: Some("观察者".into()),
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(errors.total, 1);
+    rig.engine.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_disconnect_ends_the_session_once() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        20,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    let downs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = downs.clone();
+    rig.engine.add_observer(Arc::new(move |o: &Observation| {
+        if matches!(o, Observation::LinkDown { session: 1, .. }) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    rig.start().await;
+    rig.engine.disconnect().await;
+    rig.engine.disconnect().await;
+    assert_eq!(downs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn transactions_round_trip_and_filter() {
+    let db = std::env::temp_dir().join(format!("ly-plc-transactions-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let sink: ly_plc::EventSink = Arc::new(|_| {});
+    let logbook = ly_plc::Logbook::open(&db, sink, 0).unwrap();
+    let record = |seq: i64, start_ts: i64, outcome: &str| TransactionRecord {
+        channel: "part".into(),
+        seq: Some(seq),
+        session: 1,
+        start_ts,
+        end_ts: Some(start_ts + 10),
+        outcome: outcome.into(),
+        message: format!("{outcome} {seq}"),
+        phases: vec![
+            TransactionPhase {
+                name: "published".into(),
+                ts: start_ts,
+            },
+            TransactionPhase {
+                name: "acked".into(),
+                ts: start_ts + 10,
+            },
+        ],
+        request: json!({"sn": "SN1"}).as_object().unwrap().clone(),
+        response: json!({"resultCode": 1}).as_object().unwrap().clone(),
+        context: Some("cycle=3".into()),
+        ..TransactionRecord::default()
+    };
+    logbook.record_transaction(record(1, 100, "completed"));
+    logbook.record_transaction(record(2, 200, "timeout"));
+    logbook.record_transaction(record(1, 300, "completed"));
+    let query = |q: TransactionQuery| logbook.query_transactions(&q).unwrap();
+    let started = Instant::now();
+    while logbook
+        .query_transactions(&TransactionQuery::default())
+        .unwrap()
+        .total
+        < 3
+    {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let all = query(TransactionQuery::default());
+    assert_eq!(
+        all.items.iter().map(|t| t.start_ts).collect::<Vec<_>>(),
+        vec![300, 200, 100]
+    );
+    let first = &all.items[2];
+    assert_eq!(first.key(), "part#1");
+    assert_eq!(first.phase("acked"), Some(110));
+    assert_eq!(first.request["sn"], "SN1");
+    assert_eq!(first.context.as_deref(), Some("cycle=3"));
+
+    let seq1 = query(TransactionQuery {
+        channel: Some("part".into()),
+        seq: Some(1),
+        ..TransactionQuery::default()
+    });
+    assert_eq!(seq1.total, 2);
+    let timeouts = query(TransactionQuery {
+        outcomes: vec!["timeout".into()],
+        ..TransactionQuery::default()
+    });
+    assert_eq!(timeouts.total, 1);
+    assert_eq!(timeouts.items[0].seq, Some(2));
+    let by_context = query(TransactionQuery {
+        context: Some("cycle=3".into()),
+        ..TransactionQuery::default()
+    });
+    assert_eq!(by_context.total, 3);
+    let window = query(TransactionQuery {
+        start: Some(150),
+        end: Some(250),
+        ..TransactionQuery::default()
+    });
+    assert_eq!(window.total, 1);
+    drop(logbook);
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn failed_transaction_insert_does_not_drop_the_logs_written_with_it() {
+    let db = std::env::temp_dir().join(format!("ly-plc-tx-fail-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let sink: ly_plc::EventSink = Arc::new(|_| {});
+    let logbook = ly_plc::Logbook::open(&db, sink, 0).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject BEFORE INSERT ON plc_transaction BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .unwrap();
+    }
+    logbook.record_transaction(TransactionRecord {
+        channel: "part".into(),
+        outcome: "completed".into(),
+        ..TransactionRecord::default()
+    });
+    logbook.log(ly_plc::LogEntry::new(
+        ly_plc::Level::Error,
+        ly_plc::Category::Connection,
+        "链路中断",
+    ));
+    let started = Instant::now();
+    while logbook.query(&LogQuery::default()).unwrap().total < 1 {
+        assert!(started.elapsed() < Duration::from_secs(3), "log lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        logbook
+            .query_transactions(&TransactionQuery::default())
+            .unwrap()
+            .total,
+        0
+    );
+    drop(logbook);
     let _ = std::fs::remove_file(&db);
 }
