@@ -1106,9 +1106,105 @@ async fn observers_see_every_poll_in_order_and_each_session_ending() {
     }
 
     rig.engine.remove_observer(id);
+    // 摘下时正在发出的那次通知可能仍会送达；之后开始的轮询不再通知。
+    rig.wait_polls(2).await;
     let before = seen.lock().unwrap().len();
+    rig.wait_polls(2).await;
     rig.engine.disconnect().await;
     assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+fn link_downs(rig: &support::Rig) -> Arc<std::sync::Mutex<Vec<u64>>> {
+    let downs: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+    let sink = downs.clone();
+    rig.engine.add_observer(Arc::new(move |o: &Observation| {
+        if let Observation::LinkDown { session, .. } = o {
+            sink.lock().unwrap().push(*session);
+        }
+    }));
+    downs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_link_error_and_connection_switch_each_end_the_session_once() {
+    let server = S7Server::start().await;
+    let other = S7Server::start().await;
+    let points = vec![point("a", "DB1.DBB0", DataType::U8)];
+    let rig = rig(config(server.port, SLOW_POLL_MS, points.clone()));
+    let downs = link_downs(&rig);
+    rig.start().await;
+
+    server.set_mode(Mode::Stall);
+    assert!(rig.engine.read_now("a").await.unwrap_err().is_link());
+    assert_eq!(*downs.lock().unwrap(), vec![1]);
+    server.set_mode(Mode::Normal);
+    // 链路错误不改状态，要等轮询任务按掉线处理、重拨成功。
+    wait_until("reconnect", Duration::from_secs(5), || {
+        rig.engine.status().dials >= 2 && rig.engine.status().state == LinkState::Connected
+    })
+    .await;
+    assert_eq!(
+        *downs.lock().unwrap(),
+        vec![1],
+        "lose_link must not repeat it"
+    );
+
+    rig.engine
+        .apply_config(config(other.port, SLOW_POLL_MS, points))
+        .await
+        .unwrap();
+    assert_eq!(*downs.lock().unwrap(), vec![1, 2]);
+    rig.engine.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_cancelled_while_waiting_for_the_driver_can_be_finished_later() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        SLOW_POLL_MS,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    let downs = link_downs(&rig);
+    rig.start().await;
+    server.set_mode(Mode::Stall);
+    let engine = &rig.engine;
+    // read_now 卡在驱动锁里等应答，disconnect 排在锁后面时被取消。
+    tokio::select! {
+        _ = engine.read_now("a") => panic!("read should stall"),
+        _ = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), engine.disconnect()).await;
+        } => {}
+    }
+    assert!(!engine.is_running());
+    server.set_mode(Mode::Normal);
+    engine.disconnect().await;
+    assert_eq!(engine.status().state, LinkState::Disconnected);
+    assert_eq!(*downs.lock().unwrap(), vec![1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_observer_is_removed_and_polling_goes_on() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        20,
+        vec![point("a", "DB1.DBB0", DataType::U8)],
+    ));
+    rig.engine
+        .add_observer(Arc::new(|_: &Observation| panic!("observer bug")));
+    rig.start().await;
+    rig.wait_polls(3).await;
+    let errors = rig
+        .logbook
+        .query(&LogQuery {
+            keyword: Some("观察者".into()),
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(errors.total, 1);
+    rig.engine.disconnect().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1210,6 +1306,45 @@ fn transactions_round_trip_and_filter() {
         ..TransactionQuery::default()
     });
     assert_eq!(window.total, 1);
+    drop(logbook);
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn failed_transaction_insert_does_not_drop_the_logs_written_with_it() {
+    let db = std::env::temp_dir().join(format!("ly-plc-tx-fail-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let sink: ly_plc::EventSink = Arc::new(|_| {});
+    let logbook = ly_plc::Logbook::open(&db, sink, 0).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject BEFORE INSERT ON plc_transaction BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .unwrap();
+    }
+    logbook.record_transaction(TransactionRecord {
+        channel: "part".into(),
+        outcome: "completed".into(),
+        ..TransactionRecord::default()
+    });
+    logbook.log(ly_plc::LogEntry::new(
+        ly_plc::Level::Error,
+        ly_plc::Category::Connection,
+        "链路中断",
+    ));
+    let started = Instant::now();
+    while logbook.query(&LogQuery::default()).unwrap().total < 1 {
+        assert!(started.elapsed() < Duration::from_secs(3), "log lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        logbook
+            .query_transactions(&TransactionQuery::default())
+            .unwrap()
+            .total,
+        0
+    );
     drop(logbook);
     let _ = std::fs::remove_file(&db);
 }

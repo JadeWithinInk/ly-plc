@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use ly_plc::{now_ms, Actor, LogEntry, LogQuery, PlcEngine, TransactionQuery, TransactionRecord};
+use ly_plc_contract::monitor::ChannelStatus;
 use ly_plc_contract::{Channel, Contract, ContractWatch};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -244,7 +245,7 @@ impl<H: PlcHost> PlcTools<H> {
             },
             ToolSpec {
                 name: "plc_read",
-                description: "读信号或点位的值，枚举值同时给出名字。缺省读轮询缓存；now 为 true 时立即从 PLC 读。",
+                description: "读信号或点位的值，枚举值同时给出名字。缺省读轮询缓存；now 为 true 时立即从 PLC 读。部分读失败时失败的条目带 error / errorKind；全部失败时整个结果是错误，kind 取第一个失败的分类。",
                 input_schema: schema::<ReadArgs>(),
                 effect: Effect::ReadOnly,
             },
@@ -404,6 +405,19 @@ impl<H: PlcHost> PlcTools<H> {
             }
             items.push(Value::Object(item));
         }
+        let failed: Vec<&Value> = items.iter().filter(|i| i.get("error").is_some()).collect();
+        if !items.is_empty() && failed.len() == items.len() {
+            let first = failed[0];
+            return Ok(ToolOutcome {
+                is_error: true,
+                content: json!({
+                    "error": first["error"],
+                    "kind": first["errorKind"],
+                    "now": args.now,
+                    "items": items,
+                }),
+            });
+        }
         Ok(ToolOutcome::ok(json!({ "now": args.now, "items": items })))
     }
 
@@ -424,58 +438,148 @@ impl<H: PlcHost> PlcTools<H> {
         }
     }
 
+    /// 进行中的交互（旁观者里的），按通道。
+    fn in_flight(&self) -> Vec<TransactionRecord> {
+        let Some(w) = self.host.watch() else {
+            return Vec::new();
+        };
+        w.status()
+            .channels
+            .into_iter()
+            .filter_map(|c| match c {
+                ChannelStatus::Request { in_flight, .. } => in_flight.map(|b| *b),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 按交互 ID 找：已落库的与进行中的一起比较，取开始时间最晚的一次。
     fn find_transaction(
         &self,
         key: &str,
         start: Option<i64>,
         end: Option<i64>,
-    ) -> Result<Option<TransactionRecord>, ToolOutcome> {
+    ) -> Result<Result<Option<TransactionRecord>, ToolOutcome>, ToolError> {
+        let invalid = || ToolError::InvalidArgs(format!("交互 ID 应写成 通道#序号 或 通道：{key}"));
         let (channel, seq) = match key.split_once('#') {
-            Some((ch, seq)) => {
-                let seq = seq.trim().parse::<i64>().map_err(|_| {
-                    ToolOutcome::failure("invalid", format!("交互 ID 应写成 通道#序号：{key}"))
-                })?;
-                (ch.trim().to_string(), Some(seq))
-            }
-            None => (key.trim().to_string(), None),
+            Some((ch, seq)) => (
+                ch.trim(),
+                Some(seq.trim().parse::<i64>().map_err(|_| invalid())?),
+            ),
+            None => (key.trim(), None),
         };
-        let page = self
+        if channel.is_empty() {
+            return Err(invalid());
+        }
+        if let Some(c) = self.host.contract() {
+            if !matches!(c.channels.get(channel), Some(Channel::Request(_))) {
+                return Err(ToolError::InvalidArgs(format!(
+                    "约定里没有 request 通道 {channel}"
+                )));
+            }
+        }
+        let page = match self
             .host
             .engine()
             .logbook()
             .query_transactions(&TransactionQuery {
-                channel: Some(channel.clone()),
+                channel: Some(channel.to_string()),
                 seq,
                 start,
                 end,
                 limit: Some(1),
                 ..TransactionQuery::default()
-            })
-            .map_err(|e| ToolOutcome::failure("logbook", e))?;
-        if let Some(t) = page.items.into_iter().next() {
-            return Ok(Some(t));
+            }) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(ToolOutcome::failure("logbook", e))),
+        };
+        let in_window = |t: &TransactionRecord| {
+            t.channel == channel
+                && seq.is_none_or(|s| t.seq == Some(s))
+                && start.is_none_or(|s| t.start_ts >= s)
+                && end.is_none_or(|e| t.start_ts <= e)
+        };
+        let found = page
+            .items
+            .into_iter()
+            .chain(self.in_flight().into_iter().filter(in_window))
+            .max_by_key(|t| t.start_ts);
+        Ok(Ok(found))
+    }
+
+    /// 时间窗口内的日志。指定了点位时按点位分别查询（先过滤再限量），另加不属于点位的连接、配置、约定日志。
+    fn window_logs(
+        &self,
+        from: i64,
+        to: i64,
+        points: &HashSet<String>,
+    ) -> Result<(Vec<LogEntry>, bool), String> {
+        let logbook = self.host.engine().logbook().clone();
+        let window = |point_id: Option<String>, categories: Vec<String>| LogQuery {
+            start: Some(from),
+            end: Some(to),
+            point_id,
+            categories,
+            limit: Some(1000),
+            ..LogQuery::default()
+        };
+        let mut queries = Vec::new();
+        if points.is_empty() {
+            queries.push((window(None, Vec::new()), false));
+        } else {
+            for p in points {
+                queries.push((window(Some(p.clone()), Vec::new()), false));
+            }
+            let general = ["connection", "config", "contract"]
+                .map(String::from)
+                .to_vec();
+            queries.push((window(None, general), true));
         }
-        let in_flight = self.host.watch().and_then(|w| {
-            w.status().channels.into_iter().find_map(|c| match c {
-                ly_plc_contract::monitor::ChannelStatus::Request {
-                    name, in_flight, ..
-                } if name == channel => in_flight.map(|b| *b),
-                _ => None,
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for (q, unbound_only) in queries {
+            let page = logbook.query(&q)?;
+            truncated |= page.total > page.items.len() as i64;
+            entries.extend(
+                page.items
+                    .into_iter()
+                    .filter(|e| !unbound_only || e.point_id.is_none()),
+            );
+        }
+        entries.sort_by_key(|e| (e.ts, e.id));
+        Ok((entries, truncated))
+    }
+
+    fn phase_events(t: &TransactionRecord, base: i64) -> Vec<(i64, u8, Value)> {
+        t.phases
+            .iter()
+            .map(|p| {
+                (
+                    p.ts,
+                    1,
+                    json!({
+                        "t": time::offset(p.ts - base),
+                        "ts": p.ts,
+                        "kind": "phase",
+                        "text": format!("{} {}", t.key(), p.name),
+                    }),
+                )
             })
-        });
-        Ok(in_flight.filter(|t| seq.is_none_or(|s| t.seq == Some(s))))
+            .collect()
     }
 
     fn trace(&self, args: TraceArgs) -> Result<ToolOutcome, ToolError> {
         const MARGIN: i64 = 1_000;
+        check_window(args.start, args.end)?;
         let now = now_ms();
         let limit = args.limit.unwrap_or(300).clamp(1, 1000) as usize;
         let mut selected: Vec<String> = Vec::new();
         for s in &args.signals {
             selected.push(self.resolve(s)?.1);
         }
+        let contract = self.host.contract();
         let (transaction, from, to, base) = match &args.transaction {
-            Some(key) => match self.find_transaction(key, args.start, args.end) {
+            Some(key) => match self.find_transaction(key, args.start, args.end)? {
                 Err(outcome) => return Ok(outcome),
                 Ok(None) => {
                     return Ok(ToolOutcome::failure(
@@ -485,11 +589,10 @@ impl<H: PlcHost> PlcTools<H> {
                 }
                 Ok(Some(t)) => {
                     if args.signals.is_empty() {
-                        let c = self.host.contract();
                         selected = self
                             .channel_signals(&t.channel)
                             .iter()
-                            .filter_map(|s| c.as_ref().map(|c| c.point_id(s)))
+                            .filter_map(|s| contract.as_ref().map(|c| c.point_id(s)))
                             .collect();
                     }
                     let (from, to) = (t.start_ts - MARGIN, t.end_ts.unwrap_or(now) + MARGIN);
@@ -503,43 +606,44 @@ impl<H: PlcHost> PlcTools<H> {
             }
         };
         let selected: HashSet<String> = selected.into_iter().collect();
-        let page = match self.host.engine().logbook().query(&LogQuery {
-            start: Some(from),
-            end: Some(to),
-            limit: Some(1000),
-            ..LogQuery::default()
-        }) {
-            Ok(p) => p,
+        let (logs, mut truncated) = match self.window_logs(from, to, &selected) {
+            Ok(r) => r,
             Err(e) => return Ok(ToolOutcome::failure("logbook", e)),
         };
-        let truncated_logs = page.total > page.items.len() as i64;
-        let contract = self.host.contract();
-        let mut events: Vec<(i64, u8, Value)> = page
-            .items
+        let mut events: Vec<(i64, u8, Value)> = logs
             .iter()
-            .rev()
-            .filter(|e| match &e.point_id {
-                Some(p) => selected.is_empty() || selected.contains(p),
-                None => matches!(e.category.as_str(), "connection" | "contract" | "config"),
-            })
             .map(|e| (e.ts, 0, self.event(e, base, contract.as_deref())))
             .collect();
-        if let Some(t) = &transaction {
-            for p in &t.phases {
-                events.push((
-                    p.ts,
-                    1,
-                    json!({
-                        "t": time::offset(p.ts - base),
-                        "ts": p.ts,
-                        "kind": "phase",
-                        "text": format!("{} {}", t.key(), p.name),
-                    }),
-                ));
+        match &transaction {
+            Some(t) => events.extend(Self::phase_events(t, base)),
+            None => {
+                let stored =
+                    match self
+                        .host
+                        .engine()
+                        .logbook()
+                        .query_transactions(&TransactionQuery {
+                            start: Some(from),
+                            end: Some(to),
+                            limit: Some(200),
+                            ..TransactionQuery::default()
+                        }) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(ToolOutcome::failure("logbook", e)),
+                    };
+                truncated |= stored.total > stored.items.len() as i64;
+                let in_window = |t: &TransactionRecord| t.start_ts >= from && t.start_ts <= to;
+                for t in stored
+                    .items
+                    .iter()
+                    .chain(self.in_flight().iter().filter(|t| in_window(t)))
+                {
+                    events.extend(Self::phase_events(t, base));
+                }
             }
         }
         events.sort_by_key(|(ts, order, _)| (*ts, *order));
-        let truncated = truncated_logs || events.len() > limit;
+        truncated |= events.len() > limit;
         events.truncate(limit);
         Ok(ToolOutcome::ok(json!({
             "transaction": transaction.as_ref().map(|t| summary::transaction(t, contract.as_deref())),
@@ -585,6 +689,7 @@ impl<H: PlcHost> PlcTools<H> {
     }
 
     fn transactions(&self, args: TransactionsArgs) -> Result<ToolOutcome, ToolError> {
+        check_window(args.start, args.end)?;
         let q = TransactionQuery {
             start: args.start,
             end: args.end,
@@ -607,6 +712,7 @@ impl<H: PlcHost> PlcTools<H> {
     }
 
     fn logs(&self, args: LogsArgs) -> Result<ToolOutcome, ToolError> {
+        check_window(args.start, args.end)?;
         let point_id = match &args.signal {
             Some(s) => Some(self.resolve(s)?.1),
             None => None,
@@ -642,6 +748,15 @@ impl<H: PlcHost> PlcTools<H> {
         Ok(ToolOutcome::ok(
             json!({ "total": page.total, "items": items }),
         ))
+    }
+}
+
+fn check_window(start: Option<i64>, end: Option<i64>) -> Result<(), ToolError> {
+    match (start, end) {
+        (Some(s), Some(e)) if s > e => {
+            Err(ToolError::InvalidArgs(format!("start {s} 晚于 end {e}")))
+        }
+        _ => Ok(()),
     }
 }
 

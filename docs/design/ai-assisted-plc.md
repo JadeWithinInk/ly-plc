@@ -370,17 +370,22 @@ part:
 - 各阶段时间戳：`published`（首次读到新序号）、`accepted`（确认收到）、`activeRise`、`activeFall`、`ackCleared`（撞号后 ack 清成 `none`）、`acked`；
 - 结果（`monitor::outcome`）：`completed`、`violation`（回显了，但过程中违反约定）、`timeout`、`lost`、`skipped`、`interrupted`（链路中断或序号复位）；
 - 请求字段取发布时的值，应答字段取回显 ack 那一轮的值；
-- 关联上下文：宿主通过 `ContractWatch::set_correlation` 提供，如 `cycle_id`。
+- 关联上下文：宿主调用 `ContractWatch::correlate(通道, 序号, cycle_id)` 提供，在交互结束前调用即可。
 
 排查问题时直接给出结论，例如：`part#1234：等待 resultSeq==1234 超时（5.0s），resultSeq 停在 1233；inspecting 回落后 3.2s 内没有应答`。
 
 **旁观的实现**（`ly-plc-contract::monitor`）：
-- 引擎每轮轮询读完后，在持有驱动锁期间把本轮全部读数交给观察者（`PlcEngine::add_observer`），所以旁观者按轮询顺序看到每一轮，不会与写入交错；嵌在业务软件里时，看到的正是业务软件自己的那份读数。旁观者不读系统时钟，所有时间取轮询时间，超时也只在轮询时判断。
-- `request`：序号连续 `stableReads` 轮不变（连同请求字段）才算发布，只出现一轮的毛刺不算；处理中（上一轮和这一轮 `active` 都为 1）序号变化，上一件记 `lost`；没有应答就出现新序号，上一件记 `skipped`（`decline: forbidden` 时另记违反约定）；撞号且 `ackClear: onCollision` 时，ack 先清成 `none` 再回显才算应答。会标记：电平回落前应答（`respondAfter: activeFall`）、请求字段在发布后改变、ack 写成别的序号、递增序号跳号、确认收到超时、电平保持超过 `activeMax`、应答时约束不成立。超时结束之后才回显的，另记一条"超时之后才应答"日志。
-- 旁观开始（含重连后）时序号已发布但 ack 不等于它的，按进行中的交互接着看，记录里注明发布时间不准。
-- `heartbeat`：PLC 侧超过 `timeout` 不变、上位机侧超过 3 倍 `period`（至少 `period` 加两个轮询周期）不变即判为停止，恢复时再记一条。`version`：与 `contract.version` 不一致时记日志。`state`：不在枚举里的值、转换表之外的转换记日志。`hold`：P2 只在状态里报告当前值。
-- 约束连续两轮不成立才记日志（双方逐个字段写入，两次写入之间的一轮可能暂时不成立），恢复时再记一条；回显 ack 那一轮约束不成立，直接算这次交互违反约定。
-- 就绪：连着 PLC、写了的各侧版本一致、心跳都在变化；`MonitorStatus.reasons` 列出不就绪的原因。
+- 引擎每轮轮询读完后，在持有驱动锁期间把本轮全部读数交给观察者（`PlcEngine::add_observer`），所以旁观者按轮询顺序看到每一轮，不会与写入交错；嵌在业务软件里时，看到的正是业务软件自己的那份读数。观察者 panic 时被摘下并记错误日志，不影响轮询；`ContractWatch` 在锁内只推进内存状态、投递日志，不调用宿主代码。
+- 旁观者不读系统时钟，所有时间（含它写的日志）取轮询时间，超时也只在轮询时判断。两轮之间的先后无法分辨：同一轮里同时看到的变化按对被观察方有利的顺序解释；期限只在上一轮也已超出时才算违反，回显第一次被读到时已过应答期限的，记为完成并注明"无法确定是否超时"。
+- `request`：
+  - 新请求是序号变化，或同一序号在上一件结束（或已有过上升沿）后 `active` 再次上升（`accept` 含 `activeRise` 时）；连续 `stableReads` 轮一致（连同请求字段）才确认，只出现一轮的毛刺不算，中间读失败要重新数。
+  - 确认之前：`active` 回落算进行中的那一件，上升算新请求；ack 等于新序号（撞号）以及随后清成 `none` 都记在新请求上。
+  - 处理中（上一轮和这一轮 `active` 都为 1）序号变化，上一件记 `lost`；没有应答就出现新请求，上一件记 `skipped`（`decline: forbidden` 时另记违反约定）；序号复位成 `none` 记 `interrupted`。撞号且 `ackClear: onCollision` 时，ack 先清成 `none` 再回显才算应答。
+  - 会标记：电平回落前应答（`respondAfter: activeFall`，按该件自己的上升、回落判断）、请求字段在发布后改变（电平为 1 时直接算；回落后的改变可能是在预写下一件，交互以回显或超时结束时才算）、ack 写成别的序号、递增序号跳号、确认收到超时、电平保持超过 `activeMax`、应答时约束不成立。超时结束之后才回显的，另记一条"超时之后才应答"日志。
+- 旁观开始（含重连后）时序号已发布但 ack 不等于它的，按进行中的交互接着看，记录里注明发布时间不准；`respondAfter: activeFall` 且 `ackClear: onCollision` 时，ack 等于序号而电平仍为 1，按撞号的新件接着看（电平为 1 时不可能已经应答）。
+- `heartbeat`：PLC 侧超过 `timeout` 不变、上位机侧超过 3 倍 `period`（至少 `period` 加两个轮询周期）不变即判为停止，恢复时再记一条；读到值后要见到一次变化才算在跳，读失败后同样要重新确认。`version`：与 `contract.version` 不一致时记日志。`state`：不在枚举里的值（包括旁观开始的第一个读数）、转换表之外的转换记日志。`hold`：P2 只在状态里报告当前值。
+- 约束：引用了某个 `request` 通道应答字段的，只在回显那一轮判断（应答方逐个字段写入，写的过程中可能暂时不成立），不成立时这次交互算违反约定并记日志；其余约束连续两轮不成立才记日志（读失败中断计数），恢复时再记一条。
+- 就绪：连着 PLC、写了的各侧版本读得到且一致、心跳都确认在变化；`MonitorStatus.reasons` 列出不就绪的原因。
 
 **ly-plc-sim** 合并 `tests/support` 的 S7 服务端和 gluesight production-simulator 里服务端部分的能力：
 - 记录读写请求；
@@ -439,7 +444,7 @@ impl<H: PlcHost> PlcTools<H> {
 }
 ```
 
-P2 已实现（`crates/ly-plc-tools`）。交互记录的关联上下文不经 `PlcHost`，由宿主调用 `ContractWatch::set_correlation` 提供。
+P2 已实现（`crates/ly-plc-tools`）。交互记录的关联上下文不经 `PlcHost`，由宿主调用 `ContractWatch::correlate` 提供（见 8.4）。
 
 - `Effect` 沿用 lyFlow 的模型，映射成 MCP annotations（readOnlyHint、destructiveHint、idempotentHint）。
 - 参数结构统一使用 `deny_unknown_fields`，schema 由 schemars 生成。
@@ -473,7 +478,7 @@ P2 已实现（`crates/ly-plc-tools`）。交互记录的关联上下文不经 `
 ### 8.4 关联 ID
 
 - 交互 ID：`{通道}#{序号}`，例如 `part#1234`。序号会回绕、会随 PLC 重启重置，所以日志库里由（通道、序号、开始时间）唯一确定一条交互。
-- 宿主把交互 ID 和自己的 `cycle_id` 关联起来，通过 `PlcHost::correlation()` 提供，写进日志的 `context` 列。
+- 宿主在交互结束前调用 `ContractWatch::correlate("part", 1234, cycle_id)`，把交互 ID 和自己的 `cycle_id` 关联起来，写进交互记录的 `context`，可以用 `plc_transactions` 的 `context` 参数反查。旁观者不调用宿主代码（它在驱动锁内运行），所以由宿主主动推送，而不是回调。
 - **需要在 gluesight 侧配合修改：** 调用 LyFlow 时，`run_id` 或 label 要带上 `cycle_id`。现在是 `{label}-{pid}-{自增}`，无法反查是哪个工件。改完之后，AI 可以用一个 `cycle_id` 同时在两个 MCP server 上查到 PLC 时间线、业务日志和算法运行记录。
 
 ## 9. 安全

@@ -336,17 +336,19 @@ impl Shared {
         !self.observers.lock().unwrap().1.is_empty()
     }
 
+    /// 依次通知观察者。观察者 panic 时摘下它并记一条错误日志，不影响轮询。
     fn notify(&self, observation: &Observation) {
-        let observers: Vec<Observer> = self
-            .observers
-            .lock()
-            .unwrap()
-            .1
-            .iter()
-            .map(|(_, f)| f.clone())
-            .collect();
-        for f in observers {
-            f(observation);
+        let observers: Vec<(ObserverId, Observer)> = self.observers.lock().unwrap().1.clone();
+        for (id, f) in observers {
+            let call = std::panic::AssertUnwindSafe(|| f(observation));
+            if std::panic::catch_unwind(call).is_err() {
+                self.observers.lock().unwrap().1.retain(|(i, _)| *i != id);
+                self.log(LogEntry::new(
+                    Level::Error,
+                    Category::Error,
+                    "轮询观察者出错（panic），已摘下",
+                ));
+            }
         }
     }
 
@@ -419,12 +421,13 @@ impl Shared {
     async fn driver_failed(&self, driver: &mut Driver, e: DriverError) -> PlcError {
         let error = PlcError::from(e);
         if error.is_link() {
-            if let Some(mut d) = driver.take() {
-                d.close().await;
-            }
+            let taken = driver.take();
             self.log_context.lock().unwrap().1 = None;
             *self.link_fault.lock().unwrap() = Some(error.clone());
             self.end_session();
+            if let Some(mut d) = taken {
+                d.close().await;
+            }
         }
         error
     }
@@ -702,12 +705,14 @@ impl Shared {
         }
     }
 
+    /// 关掉连接并结束连接轮次。轮次在关闭之前结束，关闭途中被取消也不会留下旧轮次。
     async fn drop_driver(&self) {
         let mut guard = self.driver.lock().await;
-        if let Some(mut d) = guard.take() {
+        let taken = guard.take();
+        self.end_session();
+        if let Some(mut d) = taken {
             d.close().await;
         }
-        self.end_session();
     }
 
     async fn lose_link(&self, last_error: &mut Option<String>, error: PlcError) {
@@ -838,7 +843,7 @@ impl PlcEngine {
 
     /// 注册轮询观察者：此后每次轮询（含 [`poll_now`](Self::poll_now)）读完、发布到缓存并计数之后，
     /// 在放开驱动锁之前收到 [`Observation::Poll`]；连接结束时收到 [`Observation::LinkDown`]。
-    /// 观察者按轮询的先后收到通知，与写入串行，不会错过任何一轮。
+    /// 观察者按轮询的先后收到通知，与写入串行，不会错过任何一轮。观察者 panic 时被摘下，并记一条错误日志。
     pub fn add_observer(&self, observer: Observer) -> ObserverId {
         let mut slot = self.shared.observers.lock().unwrap();
         slot.0 += 1;
@@ -847,6 +852,7 @@ impl PlcEngine {
         id
     }
 
+    /// 摘下观察者。正在发出的那一次通知可能仍会送达；之后开始的轮询不再通知它。
     pub fn remove_observer(&self, id: ObserverId) {
         self.shared
             .observers
@@ -865,16 +871,26 @@ impl PlcEngine {
         self.shared.logbook.set_retention(config.log_retention_days);
         let message = format!("配置已更新（{} 个点位）", config.points.len());
         let (compiled, _) = compile(config);
+        // 持有驱动锁换配置并摘下旧连接，之间没有等待点：取消只可能发生在取锁之前（什么都没改）或关闭旧连接时。
+        let mut guard = self.shared.driver.lock().await;
         let connection_changed = {
             let mut current = self.shared.compiled.write().unwrap();
             let changed = current.config.connection != compiled.config.connection;
             *current = Arc::new(compiled);
             changed
         };
-        if connection_changed {
-            self.shared.drop_driver().await;
+        let old = if connection_changed {
+            let old = guard.take();
+            self.shared.end_session();
             self.shared.log_context.lock().unwrap().1 = None;
             self.shared.status.lock().unwrap().outage_dials = 0;
+            old
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some(mut d) = old {
+            d.close().await;
         }
         self.shared
             .log(LogEntry::new(Level::Info, Category::Config, message));
@@ -898,10 +914,14 @@ impl PlcEngine {
         *task = Some(tokio::spawn(poll_loop(self.shared.clone())));
     }
 
+    /// 断开连接。可以重复调用；上一次调用中途被取消时，再调用一次会把清理做完。
     pub async fn disconnect(&self) {
         let handle = self.task.lock().unwrap().take();
-        let Some(handle) = handle else { return };
-        handle.abort();
+        match handle {
+            Some(h) => h.abort(),
+            None if self.status().state == LinkState::Disconnected => return,
+            None => {}
+        }
         self.shared.drop_driver().await;
         self.shared.link_fault.lock().unwrap().take();
         self.shared.values.lock().unwrap().clear();

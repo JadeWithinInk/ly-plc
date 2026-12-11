@@ -25,7 +25,7 @@
 - 语义问题放进 `Contract::check` 的报告（错误 / 警告，带 `signals.x` / `channels.y.z` 位置），不要在解析阶段报。
 - `contracts/gluesight-v9.yaml` 的生成结果必须与 gluesight `s7_phase1_config` 一致（`tests/gluesight_v9.rs`）；改生成逻辑或该文件时保持这个测试通过，gluesight 那边改了协议要同步期望值。
 - 设计文档第 5 节是约定格式的说明，改格式时同步。
-- 旁观者（`monitor.rs`）只读，不访问 PLC，只按轮询读数推进；所有时间取 `PollFrame.ts`，不读系统时钟，测试用合成的读数（`tests/monitor.rs`）。交互结果的取值见 `monitor::outcome`，工具层和外部按它筛选，改名属于破坏性变更。
+- 旁观者（`monitor.rs`）只读，不访问 PLC，只按轮询读数推进；所有时间（含它写的日志）取 `PollFrame.ts`，不读系统时钟，测试用合成的读数（`tests/monitor.rs`）。它在驱动锁内运行，不调用宿主代码：宿主的关联上下文由宿主用 `ContractWatch::correlate` 主动推送。新的时序判断要为"同一轮里同时看到的变化"写测试。交互结果的取值见 `monitor::outcome`，工具层和外部按它筛选，改名属于破坏性变更。
 
 ## 工具层（`crates/ly-plc-tools`）
 

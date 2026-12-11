@@ -486,3 +486,33 @@ impl Constraint {
         self.expr.eval(value_of)
     }
 }
+
+impl Bound {
+    /// 表达式引用的信号名（可能重复）。
+    pub fn signals(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.collect_signals(&mut out);
+        out
+    }
+
+    fn collect_signals<'a>(&'a self, out: &mut Vec<&'a str>) {
+        let term = |t: &'a Term, out: &mut Vec<&'a str>| {
+            if let Term::Signal(name, _) = t {
+                out.push(name.as_str());
+            }
+        };
+        match self {
+            Bound::Or(items) | Bound::And(items) => {
+                for b in items {
+                    b.collect_signals(out);
+                }
+            }
+            Bound::Not(inner) => inner.collect_signals(out),
+            Bound::Cmp(_, a, b) => {
+                term(a, out);
+                term(b, out);
+            }
+            Bound::Truth(t) => term(t, out),
+        }
+    }
+}

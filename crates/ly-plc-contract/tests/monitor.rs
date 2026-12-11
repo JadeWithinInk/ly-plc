@@ -1,12 +1,12 @@
 //! 旁观者：用协议 9 的约定逐轮喂入合成的读数，检查交互记录、日志与状态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ly_plc::{
-    Access, EventSink, LogQuery, Logbook, Observation, PlcEngine, PlcValue, PointValue, PollFrame,
-    ProtocolKind, TransactionQuery, TransactionRecord,
+    Access, EventSink, LogQuery, Logbook, Observation, PlcEngine, PlcError, PlcValue, PointValue,
+    PollFrame, ProtocolKind, TransactionQuery, TransactionRecord,
 };
 use ly_plc_contract::monitor::{outcome, ChannelStatus, Output};
 use ly_plc_contract::{Contract, ContractWatch, Monitor};
@@ -18,6 +18,10 @@ struct Rig {
     contract: Contract,
     monitor: Monitor,
     values: HashMap<String, PlcValue>,
+    /// 这些信号本轮读失败。
+    failing: HashSet<String>,
+    /// 心跳不再变化。
+    frozen: bool,
     session: u64,
     ts: i64,
     polls: u64,
@@ -50,6 +54,8 @@ impl Rig {
             contract,
             monitor,
             values,
+            failing: HashSet::new(),
+            frozen: false,
             session: 1,
             ts: 1_000_000,
             polls: 0,
@@ -73,22 +79,34 @@ impl Rig {
         self
     }
 
+    fn fail(&mut self, signal: &str, failing: bool) -> &mut Self {
+        if failing {
+            self.failing.insert(signal.into());
+        } else {
+            self.failing.remove(signal);
+        }
+        self
+    }
+
     /// 一轮轮询，间隔 50ms；顺带让双方心跳变化。
     fn poll(&mut self) -> &mut Self {
         self.ts += 50;
         self.polls += 1;
-        let beat = PlcValue::Int((self.polls % 100) as i64);
-        self.values.insert("plcHeartbeat".into(), beat.clone());
-        self.values.insert("pcHeartbeat".into(), beat);
+        if !self.frozen {
+            let beat = PlcValue::Int((self.polls % 100) as i64);
+            self.values.insert("plcHeartbeat".into(), beat.clone());
+            self.values.insert("pcHeartbeat".into(), beat);
+        }
         let values = self
             .values
             .iter()
             .map(|(name, v)| {
+                let failing = self.failing.contains(name);
                 (
                     self.contract.point_id(name),
                     PointValue {
-                        value: Some(v.clone()),
-                        error: None,
+                        value: (!failing).then(|| v.clone()),
+                        error: failing.then(|| PlcError::Rejected("读失败".into())),
                         ts: self.ts,
                     },
                 )
@@ -327,27 +345,56 @@ fn request_fields_changing_after_publish_are_flagged() {
 
 #[test]
 fn constraint_broken_at_the_answer_fails_the_part_and_is_logged() {
+    const C: &str = "resultCode == error || faultCode == 0";
     let mut rig = Rig::v9();
     rig.publish(1, "A")
         .set("inspecting", json!(false))
         .poll()
         .set("resultCode", json!(1))
         .set("faultCode", json!(5))
+        .polls(3);
+    assert!(
+        rig.logs().is_empty(),
+        "answer not committed yet: {:?}",
+        rig.logs()
+    );
+    rig.set("resultSeq", json!(1)).poll();
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::VIOLATION);
+    assert!(
+        t.message.contains(&format!("应答时违反约束 {C}")),
+        "{}",
+        t.message
+    );
+    let warning = format!("part#1：应答时违反约束 {C}");
+    assert!(rig.logs().contains(&warning), "{:?}", rig.logs());
+    assert_eq!(rig.monitor.status().violated_constraints, [C]);
+
+    rig.publish(2, "B")
+        .set("inspecting", json!(false))
+        .poll()
+        .respond(2, 1, "B");
+    assert_eq!(rig.transactions()[1].outcome, outcome::COMPLETED);
+    assert!(rig.monitor.status().violated_constraints.is_empty());
+}
+
+#[test]
+fn answer_fields_written_over_several_polls_are_judged_only_when_committed() {
+    let mut rig = Rig::v9();
+    rig.set("resultCode", json!(90))
+        .set("faultCode", json!(5))
+        .poll()
+        .publish(1, "A")
+        .set("inspecting", json!(false))
+        .poll()
+        .set("resultCode", json!(1))
+        .polls(3)
+        .set("faultCode", json!(0))
         .poll()
         .set("resultSeq", json!(1))
         .poll();
-    let t = rig.only_transaction();
-    assert_eq!(t.outcome, outcome::VIOLATION);
-    assert!(t.message.contains("resultCode == error || faultCode == 0"));
-    assert!(rig
-        .logs()
-        .iter()
-        .any(|m| m == "违反约束 resultCode == error || faultCode == 0"));
-    assert_eq!(rig.monitor.status().violated_constraints.len(), 1);
-
-    rig.set("resultCode", json!(90)).poll();
-    assert!(rig.logs().iter().any(|m| m.contains("恢复成立")));
-    assert!(rig.monitor.status().violated_constraints.is_empty());
+    assert_eq!(rig.only_transaction().outcome, outcome::COMPLETED);
+    assert!(rig.logs().is_empty(), "{:?}", rig.logs());
 }
 
 #[test]
@@ -521,9 +568,8 @@ channels:
     let logbook = Arc::new(Logbook::open(&db, sink.clone(), 0).unwrap());
     let engine = PlcEngine::new(config, logbook.clone(), sink);
     let watch = ContractWatch::attach(&engine, &contract).unwrap();
-    watch.set_correlation(Some(Arc::new(|t: &TransactionRecord| {
-        Some(format!("cycle-{}", t.seq.unwrap_or(0)))
-    })));
+    assert!(watch.correlate("job", 1, "cycle-1"));
+    assert!(!watch.correlate("nope", 1, "cycle-1"));
     engine.connect().await;
     engine.poll_now().await.ok();
     wait("first poll", || engine.status().poll_count >= 2).await;
@@ -578,4 +624,280 @@ async fn wait(what: &str, mut cond: impl FnMut() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+// ---- 审查补充：边界时序 ----
+
+/// 件 1 已完成（1,0,1）后，PLC 以同一序号再次置位在检：撞号、清零、回落、回显。
+#[test]
+fn same_seq_with_a_new_active_rise_is_a_new_part() {
+    let mut rig = Rig::v9();
+    rig.publish(1, "A")
+        .set("inspecting", json!(false))
+        .poll()
+        .respond(1, 1, "A")
+        .set("inspecting", json!(true))
+        .poll()
+        .set("resultSeq", json!(0))
+        .polls(2)
+        .set("inspecting", json!(false))
+        .poll()
+        .set("resultSeq", json!(1))
+        .poll();
+    let all = rig.transactions();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    let again = all[1];
+    assert_eq!(
+        (again.key().as_str(), again.outcome.as_str()),
+        ("part#1", outcome::COMPLETED)
+    );
+    assert_eq!(
+        Rig::phases(again),
+        [
+            "published",
+            "activeRise",
+            "accepted",
+            "ackCleared",
+            "activeFall",
+            "acked"
+        ]
+    );
+}
+
+/// （1,1,0）→（2,0,0）→（2,1,0）：回落属于件 1，上升属于件 2。
+#[test]
+fn fall_seen_while_the_next_seq_settles_belongs_to_the_old_part() {
+    let mut rig = Rig::v9();
+    rig.publish(1, "A")
+        .set("partSeq", json!(2))
+        .set("inspecting", json!(false))
+        .poll()
+        .set("inspecting", json!(true))
+        .poll();
+    let old = rig.only_transaction();
+    assert_eq!(old.outcome, outcome::SKIPPED);
+    assert!(Rig::phases(old).contains(&"activeFall"), "{old:#?}");
+    let status = serde_json::to_value(rig.monitor.status()).unwrap();
+    let part = &status["channels"][3];
+    assert_eq!(part["inFlight"]["seq"], 2);
+    let phases: Vec<&str> = part["inFlight"]["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(phases.contains(&"activeRise"), "{phases:?}");
+}
+
+/// 件 1 已回落，同一轮读到件 2 发布并置位、PC 回显件 1：不是回落前应答。
+#[test]
+fn answer_for_the_old_part_seen_with_the_next_part_active_is_not_early() {
+    let mut rig = Rig::v9();
+    rig.publish(1, "A")
+        .set("inspecting", json!(false))
+        .poll()
+        .set("resultCode", json!(1))
+        .poll()
+        .set("partSeq", json!(2))
+        .set("inspecting", json!(true))
+        .set("resultSeq", json!(1))
+        .poll();
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::COMPLETED, "{}", t.message);
+}
+
+/// （0,0,42）→（42,1,42）→（42,1,0）：清零发生在第二次稳定读，也要记下。
+#[test]
+fn ack_cleared_while_the_seq_settles_is_recorded() {
+    let mut rig = Rig::v9();
+    rig.set("resultSeq", json!(42))
+        .poll()
+        .set("partSeq", json!(42))
+        .set("inspecting", json!(true))
+        .poll()
+        .set("resultSeq", json!(0))
+        .poll()
+        .set("inspecting", json!(false))
+        .poll()
+        .respond(42, 1, "A");
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::COMPLETED, "{}", t.message);
+    assert!(Rig::phases(t).contains(&"ackCleared"));
+}
+
+/// 重连后第一轮就是（42,1,42）：电平仍为 1 时不可能已经应答，是撞号的新件。
+#[test]
+fn colliding_part_seen_first_after_reconnect_is_followed() {
+    let mut rig = Rig::v9();
+    rig.set("resultSeq", json!(42))
+        .poll()
+        .link_down()
+        .set("partSeq", json!(42))
+        .set("inspecting", json!(true))
+        .poll()
+        .set("resultSeq", json!(0))
+        .poll()
+        .set("inspecting", json!(false))
+        .poll()
+        .respond(42, 1, "A");
+    let t = rig.only_transaction();
+    assert_eq!((t.outcome.as_str(), t.session), (outcome::COMPLETED, 2));
+    assert!(Rig::phases(t).contains(&"ackCleared"));
+    assert!(t.message.contains("旁观开始时已在进行"));
+}
+
+/// 回显第一次被读到时已超出期限：同一个轮询间隔内无法分辨先后，注明而不是静默算作完成。
+#[test]
+fn answer_first_seen_past_the_deadline_is_marked_uncertain() {
+    let yaml = V9.replace("response: ~ #", "response: 1s #");
+    let mut rig = Rig::new(&yaml);
+    let published = rig.ts + 50;
+    rig.publish(8, "A").set("inspecting", json!(false)).poll();
+    while rig.ts + 50 <= published + 1000 {
+        rig.poll();
+    }
+    rig.set("resultCode", json!(1))
+        .set("resultSeq", json!(8))
+        .poll();
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::COMPLETED);
+    assert!(t.message.contains("无法确定是否超时"), "{}", t.message);
+}
+
+/// 件 1 回落后 PLC 预写下一件的 SN，再发布序号 2：件 1 记为跳过，不算改请求字段。
+#[test]
+fn next_part_prewritten_after_the_fall_is_not_blamed_on_the_previous_one() {
+    let mut rig = Rig::v9();
+    rig.publish(1, "A")
+        .set("inspecting", json!(false))
+        .poll()
+        .set("sn", json!("B"))
+        .poll()
+        .publish(2, "B");
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::SKIPPED);
+    assert!(!t.message.contains("请求字段"), "{}", t.message);
+
+    // 回落后改了字段又回显同一件：仍然算违规。
+    let mut rig = Rig::v9();
+    rig.publish(1, "A")
+        .set("inspecting", json!(false))
+        .poll()
+        .set("sn", json!("B"))
+        .poll()
+        .respond(1, 1, "A");
+    let t = rig.only_transaction();
+    assert_eq!(t.outcome, outcome::VIOLATION);
+    assert!(t.message.contains("请求字段 sn"), "{}", t.message);
+}
+
+#[test]
+fn read_failure_restarts_the_debounce() {
+    let mut rig = Rig::v9();
+    let in_flight = |rig: &Rig| {
+        rig.monitor.status().channels.iter().any(|c| {
+            matches!(
+                c,
+                ChannelStatus::Request {
+                    in_flight: Some(_),
+                    ..
+                }
+            )
+        })
+    };
+    rig.set("partSeq", json!(5))
+        .poll()
+        .fail("partSeq", true)
+        .poll()
+        .fail("partSeq", false)
+        .poll();
+    assert!(
+        !in_flight(&rig),
+        "new seq → read failure → same seq is not two stable reads"
+    );
+    rig.poll();
+    assert!(in_flight(&rig));
+}
+
+#[test]
+fn readiness_needs_a_beat_that_moves_and_readable_versions() {
+    let mut rig = Rig::v9();
+    let status = rig.monitor.status();
+    assert!(!status.ready);
+    assert!(
+        status
+            .reasons
+            .contains(&"心跳 plcHeartbeat 还没有确认在变化".to_string()),
+        "{:?}",
+        status.reasons
+    );
+    rig.poll();
+    assert!(rig.monitor.status().ready);
+
+    rig.fail("plcHeartbeat", true)
+        .fail("pcVersion", true)
+        .poll();
+    let reasons = rig.monitor.status().reasons;
+    assert!(
+        reasons.contains(&"心跳 plcHeartbeat 读不到".to_string()),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.contains(&"读不到版本 pcVersion".to_string()),
+        "{reasons:?}"
+    );
+    rig.fail("plcHeartbeat", false)
+        .fail("pcVersion", false)
+        .poll();
+    assert!(
+        !rig.monitor.status().ready,
+        "beat must move again after a failed read"
+    );
+    rig.poll();
+    assert!(rig.monitor.status().ready);
+
+    // 重连首轮心跳恒定：不就绪。
+    rig.link_down();
+    rig.frozen = true;
+    rig.polls(3);
+    assert!(!rig.monitor.status().ready);
+}
+
+#[test]
+fn state_value_outside_the_enum_is_flagged_even_on_the_first_read() {
+    // 检出时可能是 CRLF。
+    let yaml = V9
+        .replace("\r\n", "\n")
+        .replace(
+            "  # PC 写，DB2",
+            "  plcState:     { type: i16, writer: plc, offset: DBW100, enum: { 0: idle, 1: running } }\n  # PC 写，DB2",
+        )
+        .replace(
+            "  part:\n",
+            "  status:\n    pattern: state\n    signal: plcState\n    transitions: { idle: [running], running: [idle] }\n  part:\n",
+        );
+    let mut rig = Rig::new(&yaml);
+    rig.set("plcState", json!(7)).poll();
+    assert!(
+        rig.logs()
+            .contains(&"status：plcState = 7，不在枚举里".to_string()),
+        "{:?}",
+        rig.logs()
+    );
+    rig.set("plcState", json!(0))
+        .poll()
+        .set("plcState", json!(1))
+        .poll();
+    assert_eq!(rig.logs().len(), 1, "{:?}", rig.logs());
+}
+
+#[test]
+fn monitor_logs_carry_the_poll_time() {
+    let mut rig = Rig::v9();
+    rig.set("pcVersion", json!(8)).poll();
+    let Some(Output::Log(entry)) = rig.out.last() else {
+        panic!("{:?}", rig.out)
+    };
+    assert_eq!(entry.ts, rig.ts);
+    assert_eq!(entry.category, "contract");
 }

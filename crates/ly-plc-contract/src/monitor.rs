@@ -1,7 +1,10 @@
 //! 旁观者：只读，对照约定逐轮检查双方的读数，把每次 `request` 交互记成一条交互记录，
 //! 把心跳、版本、状态字和约束的问题记成日志。设计见仓库 `docs/design/ai-assisted-plc.md` 第 6 节。
+//!
+//! 只按轮询读数推进，所有时间取 [`PollFrame::ts`]。两轮读数之间发生的先后无法分辨：同一轮里同时看到的变化，
+//! 按对被观察方有利的顺序解释（例如同一轮看到电平回落和回显，不算回落前应答）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use ly_plc::{
@@ -14,8 +17,8 @@ use serde_json::{Map, Value};
 use crate::check::seq_domain;
 use crate::expr::Constraint;
 use crate::schema::{
-    AcceptTrigger, AckClear, Channel, Contract, Decline, HeartbeatChannel, HoldChannel, IntRange,
-    RequestChannel, RespondAfter, SeqStep, StateChannel, VersionChannel,
+    AcceptTrigger, AckClear, Channel, Contract, Decline, EnumNames, HeartbeatChannel, HoldChannel,
+    IntRange, RequestChannel, RespondAfter, SeqStep, StateChannel, VersionChannel,
 };
 use crate::Report;
 
@@ -29,13 +32,16 @@ pub mod outcome {
     pub const TIMEOUT: &str = "timeout";
     /// 处理中（`active` 为 1）序号变化，按约定记为丢失。
     pub const LOST: &str = "lost";
-    /// 没有应答，发起方已发布下一个序号。
+    /// 没有应答，发起方已发布下一个序号（或同一序号再次置位 `active`）。
     pub const SKIPPED: &str = "skipped";
     /// 链路中断或序号复位，交互没有结束。
     pub const INTERRUPTED: &str = "interrupted";
 }
 
-/// 旁观者产生的输出：交互记录与日志，由调用方写入日志库。
+/// 每个请求通道最多暂存多少条尚未用上的关联上下文。
+const MAX_CONTEXTS: usize = 256;
+
+/// 旁观者产生的输出：交互记录与日志，由调用方写入日志库。日志的时间是对应轮询的时间。
 #[derive(Clone, Debug)]
 pub enum Output {
     Transaction(TransactionRecord),
@@ -48,7 +54,7 @@ pub enum Output {
 pub struct MonitorStatus {
     pub interface: String,
     pub version: i64,
-    /// 连着 PLC、各侧版本一致、心跳都在变化。
+    /// 连着 PLC、写了的各侧版本一致、心跳都确认在变化。
     pub ready: bool,
     /// 不就绪的原因。
     pub reasons: Vec<String>,
@@ -56,7 +62,7 @@ pub struct MonitorStatus {
     pub connected: bool,
     pub last_poll: Option<i64>,
     pub channels: Vec<ChannelStatus>,
-    /// 当前不成立的约束（连续两轮）。
+    /// 当前不成立的约束：与应答字段无关的连续两轮不成立；与应答字段有关的在最近一次应答时不成立。
     pub violated_constraints: Vec<String>,
 }
 
@@ -101,6 +107,19 @@ pub enum ChannelStatus {
     },
 }
 
+/// 心跳状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BeatState {
+    /// 读到了值，但还没见到变化。
+    Unverified,
+    Alive,
+    /// 超过期限没有变化。
+    Stopped,
+    /// 读不到。
+    Unreadable,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeatStatus {
@@ -108,13 +127,14 @@ pub struct BeatStatus {
     pub value: Option<i64>,
     pub last_change: Option<i64>,
     pub timeout_ms: u64,
-    pub alive: bool,
+    pub state: BeatState,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionStatus {
     pub signal: String,
+    /// 最近一轮的读数；读不到时为空。
     pub value: Option<i64>,
     pub ok: bool,
 }
@@ -158,7 +178,7 @@ fn to_map(names: &[String], values: &[Option<PlcValue>]) -> Map<String, Value> {
         .collect()
 }
 
-/// 时长的简短写法：`850ms`、`3.2s`、`20min`。
+/// 时长的简短写法：`850ms`、`3.2s`、`20.0min`。
 pub fn show_ms(ms: i64) -> String {
     if ms.abs() < 1000 {
         format!("{ms}ms")
@@ -169,8 +189,9 @@ pub fn show_ms(ms: i64) -> String {
     }
 }
 
-fn log(level: Level, signal: Option<(&str, &str)>, message: String) -> Output {
+fn log(level: Level, ts: i64, signal: Option<(&str, &str)>, message: String) -> Output {
     let mut entry = LogEntry::new(level, Category::Contract, message);
+    entry.ts = ts;
     if let Some((id, name)) = signal {
         entry = entry.point(id, name);
     }
@@ -185,20 +206,32 @@ struct Txn {
     request: Vec<Option<PlcValue>>,
     response: Vec<Option<PlcValue>>,
     accepted: bool,
+    /// 撞号：ack 等于本序号，要先清成 `none` 再回显才算应答。
     collision: bool,
     joined: bool,
+    /// 电平回落后改变的请求字段：可能是发起方在预写下一件，交互结束时才算作违规。
+    pending_change: Option<String>,
     violations: Vec<String>,
+    notes: Vec<String>,
     reported: Vec<&'static str>,
 }
 
 impl Txn {
     fn phase(&mut self, name: &str, ts: i64) {
-        if !self.phases.iter().any(|p| p.name == name) {
+        if !self.has(name) {
             self.phases.push(TransactionPhase {
                 name: name.into(),
                 ts,
             });
         }
+    }
+
+    fn phase_ts(&self, name: &str) -> Option<i64> {
+        self.phases.iter().find(|p| p.name == name).map(|p| p.ts)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.phase_ts(name).is_some()
     }
 
     fn accept(&mut self, ts: i64) {
@@ -216,76 +249,108 @@ impl Txn {
         }
     }
 
-    fn has(&self, phase: &str) -> bool {
-        self.phases.iter().any(|p| p.name == phase)
+    /// `active` 为本次交互置过 1 且还没有回落。
+    fn active_high(&self) -> bool {
+        self.has("activeRise") && !self.has("activeFall")
     }
 }
 
+/// 尚未确认的新请求：序号变化，或同一序号再次置位 `active`，要连续 `stableReads` 轮一致才确认。
 struct Candidate {
     seq: i64,
     content: Vec<Option<PlcValue>>,
     first_ts: i64,
     reads: u32,
+    /// 由同一序号的电平上升触发。
+    by_rise: bool,
     /// 首次读到新序号时 `active` 仍为 1（上一轮和这一轮都是 1）。
     while_active: bool,
+    rise_ts: Option<i64>,
+    /// 候选期间 ack 等于新序号。
+    collided: bool,
+    cleared_ts: Option<i64>,
 }
 
 struct RequestWatch {
     name: String,
     cfg: RequestChannel,
+    triggers: Vec<AcceptTrigger>,
     seq_none: Option<i64>,
     ack_none: Option<i64>,
     seq_domain: Option<IntRange>,
+    /// 与本通道应答字段有关的约束：下标与原文。
+    constraints: Vec<(usize, String)>,
     baseline: bool,
     seq: Option<i64>,
     ack: Option<i64>,
     active: Option<bool>,
-    rise_ts: Option<i64>,
-    fall_ts: Option<i64>,
+    last_ts: Option<i64>,
     candidate: Option<Candidate>,
     current: Option<Txn>,
     last: Option<TransactionRecord>,
     /// 超时结束、尚未等到应答的序号：之后回显时记一条迟到日志。
     late: Option<i64>,
+    /// 本轮回显完成的交互 ID。
+    acked_now: Option<String>,
+    contexts: VecDeque<(i64, String)>,
     counts: BTreeMap<String, u64>,
 }
 
 impl RequestWatch {
-    fn new(name: &str, cfg: &RequestChannel, c: &Contract) -> Self {
+    fn new(
+        name: &str,
+        cfg: &RequestChannel,
+        c: &Contract,
+        constraints: Vec<(usize, String)>,
+    ) -> Self {
         let seq = c.signals.get(&cfg.seq);
         Self {
             name: name.into(),
             cfg: cfg.clone(),
+            triggers: cfg.accept_triggers(),
             seq_none: seq.and_then(|s| s.none),
             ack_none: c.signals.get(&cfg.ack).and_then(|s| s.none),
             seq_domain: seq.and_then(seq_domain),
+            constraints,
             baseline: false,
             seq: None,
             ack: None,
             active: None,
-            rise_ts: None,
-            fall_ts: None,
+            last_ts: None,
             candidate: None,
             current: None,
             last: None,
             late: None,
+            acked_now: None,
+            contexts: VecDeque::new(),
             counts: BTreeMap::new(),
         }
     }
 
-    fn reset(&mut self) {
-        self.baseline = false;
-        self.candidate = None;
-        self.late = None;
-        self.rise_ts = None;
-        self.fall_ts = None;
+    fn active_name(&self) -> &str {
+        self.cfg.active.as_deref().unwrap_or("active")
     }
 
     fn key(&self, seq: i64) -> String {
         format!("{}#{seq}", self.name)
     }
 
-    fn start(&mut self, seq: i64, session: u64, ts: i64, content: Vec<Option<PlcValue>>) -> Txn {
+    fn correlate(&mut self, seq: i64, context: String) {
+        self.contexts.retain(|(s, _)| *s != seq);
+        self.contexts.push_back((seq, context));
+        while self.contexts.len() > MAX_CONTEXTS {
+            self.contexts.pop_front();
+        }
+    }
+
+    fn context_of(&self, seq: i64) -> Option<String> {
+        self.contexts
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, c)| c.clone())
+    }
+
+    fn start(&self, seq: i64, session: u64, ts: i64, content: Vec<Option<PlcValue>>) -> Txn {
         Txn {
             seq,
             session,
@@ -299,37 +364,57 @@ impl RequestWatch {
             accepted: false,
             collision: false,
             joined: false,
+            pending_change: None,
             violations: Vec::new(),
+            notes: Vec::new(),
             reported: Vec::new(),
         }
     }
 
-    fn finish(&mut self, mut t: Txn, outcome: &str, message: String, end_ts: i64) -> Output {
-        let outcome = if outcome == outcome::COMPLETED && !t.violations.is_empty() {
-            outcome::VIOLATION
-        } else {
-            outcome
-        };
+    fn record(
+        &self,
+        t: &Txn,
+        outcome: &str,
+        message: String,
+        end_ts: Option<i64>,
+    ) -> TransactionRecord {
         let mut parts = vec![format!("{}：{message}", self.key(t.seq))];
         if t.joined {
             parts.push("旁观开始时已在进行，发布时间不准".into());
         }
-        parts.append(&mut t.violations);
-        t.phases.sort_by_key(|p| p.ts);
-        let record = TransactionRecord {
+        parts.extend(t.violations.iter().cloned());
+        parts.extend(t.notes.iter().cloned());
+        let mut phases = t.phases.clone();
+        phases.sort_by_key(|p| p.ts);
+        TransactionRecord {
             id: 0,
             channel: self.name.clone(),
             seq: Some(t.seq),
             session: t.session,
             start_ts: t.start_ts,
-            end_ts: Some(end_ts),
+            end_ts,
             outcome: outcome.into(),
             message: parts.join("；"),
-            phases: t.phases,
+            phases,
             request: to_map(&self.cfg.request, &t.request),
             response: to_map(&self.cfg.response, &t.response),
-            context: None,
+            context: self.context_of(t.seq),
+        }
+    }
+
+    fn finish(&mut self, mut t: Txn, outcome: &str, message: String, end_ts: i64) -> Output {
+        if matches!(outcome, outcome::COMPLETED | outcome::TIMEOUT) {
+            if let Some(changed) = t.pending_change.take() {
+                t.violate("request", format!("请求字段 {changed} 在发布序号之后改变"));
+            }
+        }
+        let outcome = if outcome == outcome::COMPLETED && !t.violations.is_empty() {
+            outcome::VIOLATION
+        } else {
+            outcome
         };
+        let record = self.record(&t, outcome, message, Some(end_ts));
+        self.contexts.retain(|(s, _)| *s != t.seq);
         *self.counts.entry(outcome.into()).or_default() += 1;
         self.last = Some(record.clone());
         Output::Transaction(record)
@@ -337,22 +422,11 @@ impl RequestWatch {
 
     fn in_flight(&self) -> Option<TransactionRecord> {
         let t = self.current.as_ref()?;
-        let mut phases = t.phases.clone();
-        phases.sort_by_key(|p| p.ts);
-        Some(TransactionRecord {
-            id: 0,
-            channel: self.name.clone(),
-            seq: Some(t.seq),
-            session: t.session,
-            start_ts: t.start_ts,
-            end_ts: None,
-            outcome: "inFlight".into(),
-            message: t.violations.join("；"),
-            phases,
-            request: to_map(&self.cfg.request, &t.request),
-            response: Map::new(),
-            context: None,
-        })
+        let message = t.violations.join("；");
+        let mut record = self.record(t, "inFlight", String::new(), None);
+        record.message = message;
+        record.response = Map::new();
+        Some(record)
     }
 
     fn link_down(&mut self, session: u64, ts: i64, out: &mut Vec<Output>) {
@@ -364,7 +438,9 @@ impl RequestWatch {
                 ts,
             ));
         }
-        self.reset();
+        self.baseline = false;
+        self.candidate = None;
+        self.late = None;
     }
 
     fn expected_after(&self, prev: Option<i64>) -> Option<i64> {
@@ -380,99 +456,130 @@ impl RequestWatch {
         }
     }
 
-    fn observe(&mut self, v: &View, violated: &[String], out: &mut Vec<Output>) {
+    /// 旁观开始（含重连后）的第一轮：已发布、还没有应答的序号按进行中的交互接着看。
+    fn begin(
+        &mut self,
+        seq: i64,
+        ack: i64,
+        active: Option<bool>,
+        content: Vec<Option<PlcValue>>,
+        v: &View,
+    ) {
         let ts = v.frame.ts;
-        let session = v.frame.session;
-        let Some(seq) = v.int(&self.cfg.seq) else {
+        self.baseline = true;
+        self.seq = Some(seq);
+        self.ack = Some(ack);
+        self.active = active;
+        if Some(seq) == self.seq_none || self.current.is_some() {
             return;
-        };
-        let Some(ack) = v.int(&self.cfg.ack) else {
+        }
+        // ack 等于序号且电平仍为 1：按约定只能在回落后应答，所以这是撞号的新一件，不是已应答的旧件。
+        let collided = ack == seq
+            && active == Some(true)
+            && self.cfg.respond_after == RespondAfter::ActiveFall
+            && self.cfg.ack_clear == AckClear::OnCollision;
+        if ack != seq || collided {
+            let mut t = self.start(seq, v.frame.session, ts, content);
+            t.joined = true;
+            t.accepted = true;
+            t.collision = collided;
+            if active == Some(true) {
+                t.phase("activeRise", ts);
+            }
+            self.current = Some(t);
+        }
+    }
+
+    fn observe(&mut self, v: &View, violated: &[bool], out: &mut Vec<Output>) {
+        self.acked_now = None;
+        let ts = v.frame.ts;
+        let readings = (|| {
+            let seq = v.int(&self.cfg.seq)?;
+            let ack = v.int(&self.cfg.ack)?;
+            let active = match &self.cfg.active {
+                Some(a) => Some(v.bool(a)?),
+                None => None,
+            };
+            Some((seq, ack, active))
+        })();
+        let Some((seq, ack, active)) = readings else {
+            // 读不到关键信号：去抖要重新数。
+            self.candidate = None;
             return;
-        };
-        let active = match &self.cfg.active {
-            Some(a) => match v.bool(a) {
-                Some(b) => Some(b),
-                None => return,
-            },
-            None => None,
         };
         let content = v.fields(&self.cfg.request);
-
         if !self.baseline {
-            self.baseline = true;
-            self.seq = Some(seq);
-            self.ack = Some(ack);
-            self.active = active;
-            if active == Some(true) {
-                self.rise_ts = Some(ts);
-            }
-            if Some(seq) != self.seq_none && ack != seq && self.current.is_none() {
-                let mut t = self.start(seq, session, ts, content);
-                t.joined = true;
-                t.accepted = true;
-                self.current = Some(t);
-            }
+            self.begin(seq, ack, active, content, v);
+            self.last_ts = Some(ts);
             return;
         }
 
-        let prev_active = self.active;
+        let prev_active = std::mem::replace(&mut self.active, active);
         let rose = prev_active == Some(false) && active == Some(true);
         let fell = prev_active == Some(true) && active == Some(false);
-        if rose {
-            self.rise_ts = Some(ts);
-        }
-        if fell {
-            self.fall_ts = Some(ts);
-        }
-        self.active = active;
         let prev_ack = self.ack.replace(ack);
 
-        if Some(seq) != self.seq {
-            let candidate = match self.candidate.take() {
-                Some(mut c) if c.seq == seq => {
-                    if c.content == content {
-                        c.reads += 1;
-                    } else {
-                        c.content = content.clone();
-                        c.reads = 1;
-                    }
-                    c
-                }
-                _ => Candidate {
-                    seq,
-                    content: content.clone(),
-                    first_ts: ts,
-                    reads: 1,
-                    while_active: prev_active == Some(true) && active == Some(true),
-                },
-            };
-            if candidate.reads >= self.cfg.stable_reads.max(1) {
-                self.confirm(candidate, ack, active, session, ts, out);
+        let by_seq = Some(seq) != self.seq;
+        let by_rise = !by_seq
+            && rose
+            && self.triggers.contains(&AcceptTrigger::ActiveRise)
+            && self.current.as_ref().is_none_or(|t| t.has("activeRise"));
+        let mut candidate = self
+            .candidate
+            .take()
+            .filter(|c| c.seq == seq && (!c.by_rise || (!by_seq && active == Some(true))));
+        if candidate.is_none() && (by_seq || by_rise) {
+            candidate = Some(Candidate {
+                seq,
+                content: content.clone(),
+                first_ts: ts,
+                reads: 0,
+                by_rise,
+                while_active: by_seq && prev_active == Some(true) && active == Some(true),
+                rise_ts: None,
+                collided: false,
+                cleared_ts: None,
+            });
+        }
+        if let Some(c) = candidate.as_mut() {
+            if c.content == content {
+                c.reads += 1;
             } else {
-                self.candidate = Some(candidate);
-                self.track(seq, ack, prev_ack, active, None, v, violated, out);
-                return;
+                c.content = content.clone();
+                c.reads = 1;
             }
-        } else {
-            self.candidate = None;
-            if let Some(t) = self.current.as_mut() {
-                if rose {
-                    t.phase("activeRise", ts);
-                    if self
-                        .cfg
-                        .accept_triggers()
-                        .contains(&AcceptTrigger::ActiveRise)
-                    {
-                        t.accept(ts);
-                    }
-                }
-                if fell {
-                    t.phase("activeFall", ts);
-                }
+            if rose {
+                c.rise_ts.get_or_insert(ts);
+            }
+            if ack == c.seq {
+                c.collided = true;
+            } else if c.collided && Some(ack) == self.ack_none && c.cleared_ts.is_none() {
+                c.cleared_ts = Some(ts);
             }
         }
 
-        self.track(seq, ack, prev_ack, active, Some(&content), v, violated, out);
+        // 候选期间：回落属于进行中的交互，上升属于候选。
+        if let Some(t) = self.current.as_mut() {
+            if fell && t.has("activeRise") {
+                t.phase("activeFall", ts);
+            }
+            if rose && candidate.is_none() && !t.has("activeRise") {
+                t.phase("activeRise", ts);
+                if self.triggers.contains(&AcceptTrigger::ActiveRise) {
+                    t.accept(ts);
+                }
+            }
+        }
+        let check_fields = candidate.is_none().then_some(content.as_slice());
+        self.track(seq, ack, prev_ack, active, check_fields, v, violated, out);
+
+        match candidate {
+            Some(c) if c.reads >= self.cfg.stable_reads.max(1) => {
+                self.confirm(c, ack, active, v.frame.session, ts, out)
+            }
+            c => self.candidate = c,
+        }
+        self.last_ts = Some(ts);
     }
 
     fn confirm(
@@ -485,7 +592,7 @@ impl RequestWatch {
         out: &mut Vec<Output>,
     ) {
         let prev = self.seq.replace(c.seq);
-        if let Some(old) = self.current.take() {
+        if let Some(mut old) = self.current.take() {
             let (outcome, message) = if Some(c.seq) == self.seq_none {
                 (
                     outcome::INTERRUPTED,
@@ -496,22 +603,25 @@ impl RequestWatch {
                     outcome::LOST,
                     format!(
                         "处理中（{} 为 1）序号变为 {}，按约定记为丢失",
-                        self.cfg.active.as_deref().unwrap_or("active"),
+                        self.active_name(),
                         c.seq
                     ),
                 )
             } else {
+                let next = if c.by_rise {
+                    format!("{} 再次置 1", self.active_name())
+                } else {
+                    format!("发起方已发布序号 {}", c.seq)
+                };
                 (
                     outcome::SKIPPED,
                     format!(
-                        "没有应答（{} 停在 {}），发起方已发布序号 {}",
+                        "没有应答（{} 停在 {}），{next}",
                         self.cfg.ack,
                         self.ack.map_or("--".into(), |a| a.to_string()),
-                        c.seq
                     ),
                 )
             };
-            let mut old = old;
             if outcome == outcome::SKIPPED && self.cfg.decline == Decline::Forbidden {
                 old.violate("decline", "约定不允许跳过（decline: forbidden）".into());
             }
@@ -520,31 +630,33 @@ impl RequestWatch {
         if Some(c.seq) == self.seq_none {
             return;
         }
-        let expected = self.expected_after(prev);
         let mut t = self.start(c.seq, session, c.first_ts, c.content);
-        if let Some(e) = expected.filter(|e| *e != c.seq) {
-            t.violate(
-                "increment",
-                format!("序号应为 {e}（seqRule.step: increment），实际为 {}", c.seq),
-            );
-        }
-        let triggers = self.cfg.accept_triggers();
-        let mut accept_at = triggers.contains(&AcceptTrigger::SeqChange).then_some(ts);
-        if active == Some(true) {
-            if let Some(rise) = self.rise_ts.filter(|r| *r >= c.first_ts) {
-                t.phase("activeRise", rise);
-                if triggers.contains(&AcceptTrigger::ActiveRise) {
-                    accept_at = Some(accept_at.map_or(rise, |a| a.min(rise)));
-                }
+        if !c.by_rise {
+            if let Some(e) = self.expected_after(prev).filter(|e| *e != c.seq) {
+                t.violate(
+                    "increment",
+                    format!("序号应为 {e}（seqRule.step: increment），实际为 {}", c.seq),
+                );
             }
         }
-        if let Some(at) = accept_at {
-            t.accept(at);
+        let rise = if c.by_rise {
+            Some(c.first_ts)
+        } else {
+            c.rise_ts
+        };
+        if let (Some(rise), Some(true)) = (rise, active) {
+            t.phase("activeRise", rise);
         }
-        if ack == c.seq {
-            match self.cfg.ack_clear {
-                AckClear::OnCollision => t.collision = true,
-                AckClear::None => t.violate(
+        let accepted = (!c.by_rise && self.triggers.contains(&AcceptTrigger::SeqChange))
+            || (t.has("activeRise") && self.triggers.contains(&AcceptTrigger::ActiveRise));
+        if accepted {
+            t.accept(ts);
+        }
+        if c.collided {
+            match (self.cfg.ack_clear, c.cleared_ts) {
+                (_, Some(cleared)) => t.phase("ackCleared", cleared),
+                (AckClear::OnCollision, None) => t.collision = ack == c.seq,
+                (AckClear::None, None) => t.violate(
                     "collision",
                     format!(
                         "新序号与 {} 相同，应答方无法表明已应答（可配置 ackClear: onCollision）",
@@ -565,7 +677,7 @@ impl RequestWatch {
         active: Option<bool>,
         content: Option<&[Option<PlcValue>]>,
         v: &View,
-        violated: &[String],
+        violated: &[bool],
         out: &mut Vec<Output>,
     ) {
         let ts = v.frame.ts;
@@ -573,6 +685,7 @@ impl RequestWatch {
             if ack == late && prev_ack != Some(ack) {
                 out.push(log(
                     Level::Warn,
+                    ts,
                     None,
                     format!(
                         "{}：超时之后才应答（{} = {late}）",
@@ -588,45 +701,70 @@ impl RequestWatch {
         let Some(mut t) = self.current.take() else {
             return;
         };
-        if let Some(content) = content.filter(|c| t.request != *c) {
-            let changed: Vec<&str> = self
-                .cfg
-                .request
-                .iter()
-                .zip(t.request.iter().zip(content))
-                .filter(|(_, (a, b))| a != b)
-                .map(|(n, _)| n.as_str())
-                .collect();
-            t.violate(
-                "request",
-                format!("请求字段 {} 在发布序号之后改变", changed.join("、")),
-            );
+        if let Some(content) = content {
+            if t.request.as_slice() == content {
+                t.pending_change = None;
+            } else {
+                let changed: Vec<&str> = self
+                    .cfg
+                    .request
+                    .iter()
+                    .zip(t.request.iter().zip(content))
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                let changed = changed.join("、");
+                if active == Some(true) {
+                    t.violate("request", format!("请求字段 {changed} 在发布序号之后改变"));
+                } else {
+                    t.pending_change = Some(changed);
+                }
+            }
         }
         if t.collision && Some(ack) == self.ack_none {
             t.collision = false;
             t.phase("ackCleared", ts);
         }
         let published = t.start_ts;
+        let response_limit = self.cfg.timeouts.response.map(|l| l.0.as_millis() as i64);
         if ack == t.seq && !t.collision {
             t.phase("acked", ts);
             t.response = v.fields(&self.cfg.response);
-            if self.cfg.respond_after == RespondAfter::ActiveFall && active == Some(true) {
+            if self.cfg.respond_after == RespondAfter::ActiveFall && t.active_high() {
                 t.violate(
                     "early",
                     format!(
                         "在 {} 回落之前应答（respondAfter: activeFall）",
-                        self.cfg.active.as_deref().unwrap_or("active")
+                        self.active_name()
                     ),
                 );
             }
             if !t.accepted {
                 t.violate("unaccepted", "还没有确认收到就应答".into());
             }
-            for c in violated {
-                t.violate("constraint", format!("应答时违反约束 {c}"));
+            let broken: Vec<&str> = self
+                .constraints
+                .iter()
+                .filter(|(i, _)| violated.get(*i) == Some(&true))
+                .map(|(_, text)| text.as_str())
+                .collect();
+            if !broken.is_empty() {
+                t.violate(
+                    "constraint",
+                    format!("应答时违反约束 {}", broken.join("、")),
+                );
             }
-            let took = show_ms(ts - published);
-            out.push(self.finish(t, outcome::COMPLETED, format!("{took} 完成"), ts));
+            if let Some(limit) = response_limit.filter(|l| ts - published > *l) {
+                t.notes.push(format!(
+                    "回显发生在应答期限 {} 前后的同一个轮询间隔内（读到时已超出 {}），无法确定是否超时",
+                    show_ms(limit),
+                    show_ms(ts - published - limit)
+                ));
+            }
+            let message = format!("{} 完成", show_ms(ts - published));
+            let key = self.key(t.seq);
+            out.push(self.finish(t, outcome::COMPLETED, message, ts));
+            self.acked_now = Some(key);
             return;
         }
         if prev_ack != Some(ack) && Some(ack) != self.ack_none && ack != t.seq {
@@ -635,34 +773,33 @@ impl RequestWatch {
                 format!("{} 写成了 {ack}，不是当前序号 {}", self.cfg.ack, t.seq),
             );
         }
+        // 期限只在本轮之前的读数也已超出时才算违反：本轮看到的变化可能发生在期限之前。
+        let prev_ts = self.last_ts.unwrap_or(ts);
         if let Some(limit) = self.cfg.timeouts.accept {
-            if !t.accepted && ts - published > limit.0.as_millis() as i64 {
+            let limit = limit.0.as_millis() as i64;
+            if !t.accepted && prev_ts - published > limit {
                 t.violate(
                     "acceptTimeout",
-                    format!(
-                        "发布后 {} 内没有确认收到",
-                        show_ms(limit.0.as_millis() as i64)
-                    ),
+                    format!("发布后 {} 内没有确认收到", show_ms(limit)),
                 );
             }
         }
-        if let (Some(limit), Some(true), Some(rise)) =
-            (self.cfg.timeouts.active_max, active, self.rise_ts)
+        if let (Some(limit), Some(rise)) = (self.cfg.timeouts.active_max, t.phase_ts("activeRise"))
         {
             let limit = limit.0.as_millis() as i64;
-            if t.has("activeRise") && ts - rise > limit {
+            let held_until = if t.has("activeFall") {
+                None
+            } else {
+                Some(prev_ts)
+            };
+            if held_until.is_some_and(|h| h - rise > limit) {
                 t.violate(
                     "activeMax",
-                    format!(
-                        "{} 保持为 1 超过 {}",
-                        self.cfg.active.as_deref().unwrap_or("active"),
-                        show_ms(limit)
-                    ),
+                    format!("{} 保持为 1 超过 {}", self.active_name(), show_ms(limit)),
                 );
             }
         }
-        if let Some(limit) = self.cfg.timeouts.response {
-            let limit = limit.0.as_millis() as i64;
+        if let Some(limit) = response_limit {
             if ts - published > limit {
                 let mut message = format!(
                     "等待 {}=={} 超时（{}），{} 停在 {}",
@@ -672,10 +809,12 @@ impl RequestWatch {
                     self.cfg.ack,
                     ack
                 );
-                if let (Some(a), Some(fall)) = (&self.cfg.active, self.fall_ts) {
-                    if t.has("activeFall") {
-                        message += &format!("；{a} 回落后 {} 内没有应答", show_ms(ts - fall));
-                    }
+                if let Some(fall) = t.phase_ts("activeFall") {
+                    message += &format!(
+                        "；{} 回落后 {} 内没有应答",
+                        self.active_name(),
+                        show_ms(ts - fall)
+                    );
                 }
                 self.late = Some(t.seq);
                 out.push(self.finish(t, outcome::TIMEOUT, message, ts));
@@ -704,7 +843,7 @@ struct Beat {
     timeout: i64,
     value: Option<i64>,
     last_change: Option<i64>,
-    alive: bool,
+    state: Option<BeatState>,
 }
 
 impl Beat {
@@ -715,41 +854,50 @@ impl Beat {
             timeout,
             value: None,
             last_change: None,
-            alive: false,
+            state: None,
         }
     }
 
     fn reset(&mut self) {
         self.value = None;
         self.last_change = None;
-        self.alive = false;
+        self.state = None;
     }
 
     fn observe(&mut self, side: &str, v: &View, out: &mut Vec<Output>) {
         let ts = v.frame.ts;
         let Some(value) = v.int(&self.signal) else {
-            return;
-        };
-        let Some(old) = self.value.replace(value) else {
-            self.last_change = Some(ts);
-            self.alive = true;
+            // 读不到时重新开始确认：恢复后要再看到变化才算在跳。
+            self.value = None;
+            self.state = Some(BeatState::Unreadable);
             return;
         };
         let at = Some((self.point_id.as_str(), self.signal.as_str()));
+        let Some(old) = self.value.replace(value) else {
+            self.last_change = Some(ts);
+            if self.state != Some(BeatState::Stopped) {
+                self.state = Some(BeatState::Unverified);
+            }
+            return;
+        };
         if old != value {
             self.last_change = Some(ts);
-            if !self.alive {
-                self.alive = true;
+            if self.state == Some(BeatState::Stopped) {
                 out.push(log(
                     Level::Info,
+                    ts,
                     at,
                     format!("{side}心跳 {} 恢复变化", self.signal),
                 ));
             }
-        } else if self.alive && self.last_change.is_some_and(|t| ts - t > self.timeout) {
-            self.alive = false;
+            self.state = Some(BeatState::Alive);
+        } else if self.state != Some(BeatState::Stopped)
+            && self.last_change.is_some_and(|t| ts - t > self.timeout)
+        {
+            self.state = Some(BeatState::Stopped);
             out.push(log(
                 Level::Warn,
+                ts,
                 at,
                 format!(
                     "{side}心跳 {} 已 {} 没有变化（停在 {value}）",
@@ -766,7 +914,7 @@ impl Beat {
             value: self.value,
             last_change: self.last_change,
             timeout_ms: self.timeout as u64,
-            alive: self.alive,
+            state: self.state.unwrap_or(BeatState::Unverified),
         }
     }
 }
@@ -781,6 +929,8 @@ struct VersionSide {
     signal: String,
     point_id: String,
     value: Option<i64>,
+    /// 最近一次记过日志的读数，避免读失败后恢复时重复记。
+    logged: Option<i64>,
 }
 
 struct VersionWatch {
@@ -792,12 +942,12 @@ struct VersionWatch {
 
 impl VersionWatch {
     fn observe(&mut self, v: &View, out: &mut Vec<Output>) {
-        for (side, s) in [("PLC", &mut self.plc), ("上位机", &mut self.pc)] {
+        let ts = v.frame.ts;
+        for (side, s) in [("PLC ", &mut self.plc), ("上位机", &mut self.pc)] {
             let Some(s) = s else { continue };
-            let Some(value) = v.int(&s.signal) else {
-                continue;
-            };
-            let old = s.value.replace(value);
+            s.value = v.int(&s.signal);
+            let Some(value) = s.value else { continue };
+            let old = s.logged.replace(value);
             if old == Some(value) {
                 continue;
             }
@@ -805,6 +955,7 @@ impl VersionWatch {
             if value != self.expected {
                 out.push(log(
                     Level::Warn,
+                    ts,
                     at,
                     format!(
                         "{side}协议版本 {} = {value}，约定为 {}",
@@ -814,6 +965,7 @@ impl VersionWatch {
             } else if old.is_some() {
                 out.push(log(
                     Level::Info,
+                    ts,
                     at,
                     format!("{side}协议版本 {} 与约定一致", s.signal),
                 ));
@@ -840,7 +992,7 @@ struct StateWatch {
     name: String,
     cfg: StateChannel,
     point_id: String,
-    names: Option<crate::schema::EnumNames>,
+    names: Option<EnumNames>,
     value: Option<i64>,
 }
 
@@ -850,25 +1002,25 @@ impl StateWatch {
     }
 
     fn observe(&mut self, v: &View, out: &mut Vec<Output>) {
+        let ts = v.frame.ts;
         let Some(value) = v.int(&self.cfg.signal) else {
             return;
         };
-        let Some(old) = self.value.replace(value) else {
-            return;
-        };
-        if old == value {
+        let old = self.value.replace(value);
+        if old == Some(value) {
             return;
         }
         let at = Some((self.point_id.as_str(), self.cfg.signal.as_str()));
-        let (Some(from), Some(to)) = (self.name_of(old), self.name_of(value)) else {
+        let Some(to) = self.name_of(value) else {
             out.push(log(
                 Level::Warn,
+                ts,
                 at,
-                format!(
-                    "{}：{} 从 {old} 变为 {value}，不在枚举里",
-                    self.name, self.cfg.signal
-                ),
+                format!("{}：{} = {value}，不在枚举里", self.name, self.cfg.signal),
             ));
+            return;
+        };
+        let Some(from) = old.and_then(|o| self.name_of(o)) else {
             return;
         };
         if from == to {
@@ -882,6 +1034,7 @@ impl StateWatch {
         if !allowed {
             out.push(log(
                 Level::Warn,
+                ts,
                 at,
                 format!("{}：非法状态转换 {from} → {to}", self.name),
             ));
@@ -899,7 +1052,11 @@ enum Watch {
 
 struct ConstraintWatch {
     constraint: Constraint,
+    /// 引用了某个请求通道的应答字段：只在回显时判断（写入应答的过程中可能暂时不成立）。
+    on_answer: bool,
     false_reads: u32,
+    /// 最近一次回显时不成立。
+    answered_false: bool,
 }
 
 /// 旁观者的状态机。按轮询顺序喂入 [`Observation`]，产生交互记录和日志；不访问 PLC。
@@ -926,13 +1083,53 @@ impl Monitor {
             .iter()
             .map(|(name, _)| (name.to_string(), contract.point_id(name)))
             .collect();
+        let compiled: Vec<Constraint> = contract
+            .constraints
+            .iter()
+            .filter_map(|text| Constraint::compile(text, contract).ok())
+            .collect();
+        let answers: Vec<&String> = contract
+            .channels
+            .iter()
+            .filter_map(|(_, ch)| match ch {
+                Channel::Request(r) => Some(r.response.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let constraints: Vec<ConstraintWatch> = compiled
+            .into_iter()
+            .map(|constraint| ConstraintWatch {
+                on_answer: constraint
+                    .expr
+                    .signals()
+                    .iter()
+                    .any(|s| answers.iter().any(|a| a == s)),
+                constraint,
+                false_reads: 0,
+                answered_false: false,
+            })
+            .collect();
         let poll_ms = contract.connection.poll_interval_ms as i64;
         let channels = contract
             .channels
             .iter()
             .map(|(name, ch)| match ch {
                 Channel::Request(r) => {
-                    Watch::Request(Box::new(RequestWatch::new(name, r, contract)))
+                    let related = constraints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            c.on_answer
+                                && c.constraint
+                                    .expr
+                                    .signals()
+                                    .iter()
+                                    .any(|s| r.response.iter().any(|f| f == s))
+                        })
+                        .map(|(i, c)| (i, c.constraint.text.clone()))
+                        .collect();
+                    Watch::Request(Box::new(RequestWatch::new(name, r, contract, related)))
                 }
                 Channel::Heartbeat(HeartbeatChannel { plc, pc }) => {
                     Watch::Heartbeat(HeartbeatWatch {
@@ -960,6 +1157,7 @@ impl Monitor {
                             signal: s.clone(),
                             point_id: ids[s].clone(),
                             value: None,
+                            logged: None,
                         })
                     };
                     Watch::Version(VersionWatch {
@@ -986,15 +1184,6 @@ impl Monitor {
                 }),
             })
             .collect();
-        let constraints = contract
-            .constraints
-            .iter()
-            .filter_map(|text| Constraint::compile(text, contract).ok())
-            .map(|constraint| ConstraintWatch {
-                constraint,
-                false_reads: 0,
-            })
-            .collect();
         Ok(Self {
             interface: contract.interface.clone(),
             version: contract.version,
@@ -1005,6 +1194,20 @@ impl Monitor {
             channels,
             constraints,
         })
+    }
+
+    /// 把宿主的关联上下文（如 `cycle_id`）关联到交互 `channel#seq`，写进它的 [`TransactionRecord::context`]。
+    /// 在交互结束之前调用；同一序号再次关联时覆盖。通道不是 `request` 通道时返回 `false`。
+    pub fn correlate(&mut self, channel: &str, seq: i64, context: impl Into<String>) -> bool {
+        for ch in &mut self.channels {
+            if let Watch::Request(r) = ch {
+                if r.name == channel {
+                    r.correlate(seq, context.into());
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn observe(&mut self, observation: &Observation) -> Vec<Output> {
@@ -1043,6 +1246,7 @@ impl Monitor {
                 Watch::Version(v) => {
                     for s in v.plc.iter_mut().chain(v.pc.iter_mut()) {
                         s.value = None;
+                        s.logged = None;
                     }
                 }
                 Watch::Hold(h) => h.values.iter_mut().for_each(|v| *v = None),
@@ -1055,20 +1259,26 @@ impl Monitor {
     }
 
     fn poll(&mut self, frame: &PollFrame, out: &mut Vec<Output>) {
+        let ts = frame.ts;
         let v = View {
             frame,
             ids: &self.ids,
         };
         let value_of = |s: &str| v.get(s).cloned();
-        let mut violated = Vec::new();
+        let mut violated = Vec::with_capacity(self.constraints.len());
         for c in &mut self.constraints {
-            match c.constraint.eval(&value_of) {
+            let result = c.constraint.eval(&value_of);
+            violated.push(result == Ok(false));
+            if c.on_answer {
+                continue;
+            }
+            match result {
                 Ok(false) => {
-                    violated.push(c.constraint.text.clone());
                     c.false_reads += 1;
                     if c.false_reads == 2 {
                         out.push(log(
                             Level::Warn,
+                            ts,
                             None,
                             format!("违反约束 {}", c.constraint.text),
                         ));
@@ -1078,18 +1288,37 @@ impl Monitor {
                     if c.false_reads >= 2 {
                         out.push(log(
                             Level::Info,
+                            ts,
                             None,
                             format!("约束 {} 恢复成立", c.constraint.text),
                         ));
                     }
                     c.false_reads = 0;
                 }
+                // 读不到值：还没报出来的连续计数中断；已经报了的等它恢复成立再记。
+                Err(_) if c.false_reads < 2 => c.false_reads = 0,
                 Err(_) => {}
             }
         }
         for ch in &mut self.channels {
             match ch {
-                Watch::Request(r) => r.observe(&v, &violated, out),
+                Watch::Request(r) => {
+                    r.observe(&v, &violated, out);
+                    if let Some(key) = r.acked_now.clone() {
+                        for &(i, _) in &r.constraints {
+                            let c = &mut self.constraints[i];
+                            c.answered_false = violated[i];
+                            if violated[i] {
+                                out.push(log(
+                                    Level::Warn,
+                                    ts,
+                                    None,
+                                    format!("{key}：应答时违反约束 {}", c.constraint.text),
+                                ));
+                            }
+                        }
+                    }
+                }
                 Watch::Heartbeat(h) => {
                     if let Some(b) = &mut h.plc {
                         b.observe("PLC ", &v, out);
@@ -1101,9 +1330,7 @@ impl Monitor {
                 Watch::Version(w) => w.observe(&v, out),
                 Watch::Hold(h) => {
                     for (s, slot) in h.signals.iter().zip(h.values.iter_mut()) {
-                        if let Some(value) = v.get(s) {
-                            *slot = Some(value.clone());
-                        }
+                        *slot = v.get(s).cloned();
                     }
                 }
                 Watch::State(s) => s.observe(&v, out),
@@ -1151,8 +1378,14 @@ impl Monitor {
             for ch in &channels {
                 match ch {
                     ChannelStatus::Heartbeat { plc, pc, .. } => {
-                        for b in plc.iter().chain(pc.iter()).filter(|b| !b.alive) {
-                            reasons.push(format!("心跳 {} 没有在变化", b.signal));
+                        for b in plc.iter().chain(pc.iter()) {
+                            let why = match b.state {
+                                BeatState::Alive => continue,
+                                BeatState::Unverified => "还没有确认在变化",
+                                BeatState::Stopped => "没有在变化",
+                                BeatState::Unreadable => "读不到",
+                            };
+                            reasons.push(format!("心跳 {} {why}", b.signal));
                         }
                     }
                     ChannelStatus::Version { plc, pc, .. } => {
@@ -1161,7 +1394,7 @@ impl Monitor {
                                 Some(v) => {
                                     format!("版本 {} = {v}，约定为 {}", s.signal, self.version)
                                 }
-                                None => format!("还没有读到版本 {}", s.signal),
+                                None => format!("读不到版本 {}", s.signal),
                             });
                         }
                     }
@@ -1181,57 +1414,50 @@ impl Monitor {
             violated_constraints: self
                 .constraints
                 .iter()
-                .filter(|c| c.false_reads >= 2)
+                .filter(|c| {
+                    if c.on_answer {
+                        c.answered_false
+                    } else {
+                        c.false_reads >= 2
+                    }
+                })
                 .map(|c| c.constraint.text.clone())
                 .collect(),
         }
     }
 }
 
-/// 交互记录的关联上下文，如宿主的 `cycle_id`，写进 [`TransactionRecord::context`]。
-pub type Correlate = Arc<dyn Fn(&TransactionRecord) -> Option<String> + Send + Sync>;
-
 /// 挂在引擎上的旁观者：注册轮询观察者，把交互记录和日志写进引擎的日志库。
+///
+/// 观察者在引擎持有驱动锁时运行，只做内存里的状态推进和投递日志，不调用宿主代码。
 pub struct ContractWatch {
     monitor: Arc<Mutex<Monitor>>,
-    correlate: Arc<Mutex<Option<Correlate>>>,
     id: ObserverId,
 }
 
 impl ContractWatch {
     pub fn attach(engine: &PlcEngine, contract: &Contract) -> Result<Self, Report> {
         let monitor = Arc::new(Mutex::new(Monitor::new(contract)?));
-        let correlate: Arc<Mutex<Option<Correlate>>> = Arc::default();
         let logbook = engine.logbook().clone();
-        let (m, c) = (monitor.clone(), correlate.clone());
+        let m = monitor.clone();
         let id = engine.add_observer(Arc::new(move |o: &Observation| {
             let outputs = m.lock().unwrap().observe(o);
-            if outputs.is_empty() {
-                return;
-            }
-            let correlate = c.lock().unwrap().clone();
             for output in outputs {
                 match output {
-                    Output::Transaction(mut t) => {
-                        if let Some(f) = &correlate {
-                            t.context = f(&t);
-                        }
-                        logbook.record_transaction(t);
-                    }
+                    Output::Transaction(t) => logbook.record_transaction(t),
                     Output::Log(entry) => logbook.log(entry),
                 }
             }
         }));
-        Ok(Self {
-            monitor,
-            correlate,
-            id,
-        })
+        Ok(Self { monitor, id })
     }
 
-    /// 设置交互记录的关联上下文。
-    pub fn set_correlation(&self, correlate: Option<Correlate>) {
-        *self.correlate.lock().unwrap() = correlate;
+    /// 见 [`Monitor::correlate`]。
+    pub fn correlate(&self, channel: &str, seq: i64, context: impl Into<String>) -> bool {
+        self.monitor
+            .lock()
+            .unwrap()
+            .correlate(channel, seq, context)
     }
 
     pub fn status(&self) -> MonitorStatus {

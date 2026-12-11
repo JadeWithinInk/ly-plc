@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ly_plc::{Access, Actor, EventSink, Logbook, PlcEngine, TransactionQuery};
+use ly_plc::{
+    Access, Actor, Category, EventSink, Level, LogEntry, LogQuery, Logbook, PlcEngine,
+    TransactionQuery,
+};
 use ly_plc_contract::{Contract, ContractWatch};
 use ly_plc_tools::{Effect, PlcHost, PlcTools, Target, ToolError};
 use serde_json::{json, Value};
@@ -317,4 +320,138 @@ async fn without_a_contract_tools_fall_back_to_point_ids() {
     assert_eq!(status["monitor"], Value::Null);
     let read = rig.call("plc_read", json!({ "signals": ["code"] })).await;
     assert_eq!(read["items"][0]["pointId"], "code");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_prefers_the_latest_occurrence_and_keeps_relevant_events_under_noise() {
+    let rig = rig(true, "trace-latest").await;
+    rig.job().await;
+    let e = rig.engine();
+    e.write_point("seq", &json!(2)).await.unwrap();
+    e.poll_now().await.unwrap();
+
+    let latest = rig.call("plc_trace", json!({ "transaction": "job" })).await;
+    assert_eq!(
+        latest["transaction"]["seq"], 2,
+        "in-flight job#2 is newer than stored job#1"
+    );
+    assert_eq!(latest["transaction"]["outcome"], "inFlight");
+
+    let actor = Actor::Agent("test".into());
+    let none = rig
+        .tools
+        .call(
+            "plc_trace",
+            json!({ "transaction": "job#2", "end": 0 }),
+            &actor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        none.content["kind"], "notFound",
+        "time filter applies to in-flight too"
+    );
+
+    // 窗口内大量无关点位的日志，不能把交互相关的事件挤掉。
+    let t = e
+        .logbook()
+        .query_transactions(&TransactionQuery::default())
+        .unwrap()
+        .items
+        .pop()
+        .unwrap();
+    for i in 0..1100 {
+        let mut entry = LogEntry::new(Level::Info, Category::Value, format!("noise {i}"))
+            .point("spare", "spare");
+        // 比交互里的事件都新：只按时间取最新 1000 条会把它们全挤掉。
+        entry.ts = t.end_ts.unwrap() + 500;
+        e.logbook().log(entry);
+    }
+    let logbook = e.logbook().clone();
+    wait(|| {
+        logbook
+            .query(&LogQuery {
+                point_id: Some("spare".into()),
+                ..LogQuery::default()
+            })
+            .unwrap()
+            .total
+            >= 1100
+    })
+    .await;
+    let trace = rig
+        .call("plc_trace", json!({ "transaction": "job#1" }))
+        .await;
+    let texts: Vec<&str> = trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("ack 0 → 1")),
+        "{texts:#?}"
+    );
+    assert!(texts.iter().all(|t| !t.contains("noise")));
+
+    let window = rig
+        .call(
+            "plc_trace",
+            json!({ "start": t.start_ts - 10, "end": t.start_ts + 5000, "signals": ["code"] }),
+        )
+        .await;
+    let texts: Vec<&str> = window["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.contains(&"job#1 acked"),
+        "window trace carries phases: {texts:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_ids_and_windows_are_argument_errors() {
+    let rig = rig(true, "args").await;
+    let actor = Actor::Agent("test".into());
+    for args in [
+        json!({ "transaction": "#1" }),
+        json!({ "transaction": "job#x" }),
+        json!({ "transaction": "nope#1" }),
+        json!({ "start": 10, "end": 5 }),
+    ] {
+        assert!(
+            matches!(
+                rig.tools.call("plc_trace", args.clone(), &actor).await,
+                Err(ToolError::InvalidArgs(_))
+            ),
+            "{args}"
+        );
+    }
+    assert!(matches!(
+        rig.tools
+            .call("plc_transactions", json!({ "start": 10, "end": 5 }), &actor)
+            .await,
+        Err(ToolError::InvalidArgs(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_everything_offline_is_an_error_with_the_link_kind() {
+    let rig = rig(true, "offline").await;
+    rig.engine().disconnect().await;
+    let out = rig
+        .tools
+        .call(
+            "plc_read",
+            json!({ "signals": ["seq", "code"], "now": true }),
+            &Actor::Agent("test".into()),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{}", out.text());
+    assert_eq!(out.content["kind"], "offline");
+    assert_eq!(out.content["items"].as_array().unwrap().len(), 2);
 }

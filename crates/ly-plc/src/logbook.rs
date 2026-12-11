@@ -578,9 +578,9 @@ fn purge(conn: &Connection, days: u32) {
     );
 }
 
-fn insert_batch(
+/// 交互记录与日志分开提交，一边写入失败不会连累另一边。
+fn insert_transactions(
     conn: &mut Connection,
-    batch: &mut [LogEntry],
     transactions: &[TransactionRecord],
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
@@ -604,6 +604,11 @@ fn insert_batch(
             ])?;
         }
     }
+    tx.commit()
+}
+
+fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO plc_log (ts, level, category, point_id, point_name, message, old_value, new_value, context, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -662,10 +667,16 @@ fn writer_loop(
                 None
             };
         }
-        match insert_batch(&mut conn, &mut batch, &transactions) {
-            Ok(()) if batch.is_empty() => {}
-            Ok(()) => sink(PlcEvent::Logs(batch)),
-            Err(e) => eprintln!("PLC 日志写入失败: {e}"),
+        if !transactions.is_empty() {
+            if let Err(e) = insert_transactions(&mut conn, &transactions) {
+                eprintln!("PLC 交互记录写入失败: {e}");
+            }
+        }
+        if !batch.is_empty() {
+            match insert_batch(&mut conn, &mut batch) {
+                Ok(()) => sink(PlcEvent::Logs(batch)),
+                Err(e) => eprintln!("PLC 日志写入失败: {e}"),
+            }
         }
     }
 }
