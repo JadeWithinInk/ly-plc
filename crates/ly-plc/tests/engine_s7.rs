@@ -1,11 +1,14 @@
 //! 引擎对着进程内的 S7 测试服务端（`support`）：按需读、写后确认、只写点位、原始字节点位、
-//! 带类型的错误、重拨统计。
+//! 带类型的错误、重拨统计、日志关联上下文与操作来源。
 
 mod support;
 
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use ly_plc::{Access, DataType, EdgeMode, LinkState, LogQuery, PlcError, PlcValue, VerifyOptions};
+use ly_plc::{
+    Access, Actor, DataType, EdgeMode, LinkState, LogQuery, PlcError, PlcValue, VerifyOptions,
+};
 use serde_json::json;
 use support::{config, point, rig, wait_until, Mode, Read, S7Server, AREA_DB};
 
@@ -805,30 +808,229 @@ async fn context_point_no_longer_polled_stops_tagging_logs() {
     rig.engine.disconnect().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_failure_on_demand_stops_tagging_logs_before_the_poll_task_notices() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        SLOW_POLL_MS,
+        vec![
+            point("seq", "DB1.DBW0", DataType::U16),
+            point("out", "DB1.DBB4", DataType::U8),
+        ],
+    ));
+    server.set_db(1, 0, &[0, 12]);
+    rig.start().await;
+    rig.engine.set_log_context(request_seq());
+    rig.engine.poll_now().await.unwrap();
+
+    server.set_mode(Mode::Stall);
+    let e = rig.engine.read_now("seq").await.unwrap_err();
+    assert!(matches!(e, PlcError::Timeout(_)), "{e:?}");
+    server.set_mode(Mode::Normal);
+    // 轮询任务还没睡醒：连接已关，写入直接 Offline，日志不再带旧的上下文。
+    let e = rig
+        .engine
+        .with_actor(Actor::App)
+        .write_point("out", &json!(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, PlcError::Offline(_)), "{e:?}");
+    wait_until("write log", Duration::from_secs(3), || {
+        !writes_of(&rig, "out").is_empty()
+    })
+    .await;
+    let log = &writes_of(&rig, "out")[0];
+    assert_eq!(
+        (log.context.as_deref(), log.actor.as_deref()),
+        (None, Some("app"))
+    );
+    rig.engine.disconnect().await;
+}
+
+// ---- 操作来源 ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_through_an_actor_scope_are_logged_with_the_actor() {
+    let server = S7Server::start().await;
+    let rig = rig(config(
+        server.port,
+        SLOW_POLL_MS,
+        vec![
+            point("plain", "DB1.DBB0", DataType::U8),
+            point("agent", "DB1.DBB1", DataType::U8),
+            point("app", "DB1.DBB2", DataType::U8),
+        ],
+    ));
+    rig.start().await;
+
+    rig.engine.write_point("plain", &json!(1)).await.unwrap();
+    let agent = rig.engine.with_actor(Actor::Agent("claude-code".into()));
+    assert_eq!(agent.actor().to_string(), "agent:claude-code");
+    server.pin_db(1, 1, 9, Some(1));
+    agent
+        .write_point_verified("agent", &json!(2), verify(3))
+        .await
+        .unwrap();
+    rig.engine
+        .with_actor(Actor::App)
+        .write_point("app", &json!(3))
+        .await
+        .unwrap();
+
+    let by = |actor: &str| {
+        rig.logbook
+            .query(&LogQuery {
+                actor: Some(actor.into()),
+                categories: vec!["write".into()],
+                ..LogQuery::default()
+            })
+            .unwrap()
+            .items
+    };
+    wait_until("actor logs", Duration::from_secs(3), || {
+        by("app").len() == 1
+    })
+    .await;
+    let agent_logs = by("agent:claude-code");
+    assert_eq!(
+        agent_logs.len(),
+        3,
+        "两次写入加一条读回不一致：{agent_logs:?}"
+    );
+    assert!(agent_logs
+        .iter()
+        .all(|e| e.point_id.as_deref() == Some("agent")));
+    assert_eq!(by("agent").len(), 3, "`agent` 匹配全部 AI 客户端");
+    rig.engine
+        .with_actor(Actor::Agent("a_b".into()))
+        .write_point("app", &json!(4))
+        .await
+        .unwrap();
+    rig.logbook.log(
+        ly_plc::LogEntry::new(ly_plc::Level::Info, ly_plc::Category::Write, "外部写入")
+            .actor(&Actor::Agent("x".into())),
+    );
+    rig.logbook.log({
+        let mut e = ly_plc::LogEntry::new(ly_plc::Level::Info, ly_plc::Category::Write, "大写");
+        e.actor = Some("AGENT:x".into());
+        e
+    });
+    rig.logbook.log({
+        let mut e = ly_plc::LogEntry::new(ly_plc::Level::Info, ly_plc::Category::Write, "通配");
+        e.actor = Some("agent:aXb".into());
+        e
+    });
+    wait_until("more actor logs", Duration::from_secs(3), || {
+        by("agent").len() == 6
+    })
+    .await;
+    assert_eq!(by("agent:a_b").len(), 1, "`_` 不当通配符");
+    assert!(
+        by("AGENT").is_empty()
+            && by("agent")
+                .iter()
+                .all(|e| e.actor.as_deref() != Some("AGENT:x"))
+    );
+    assert_eq!(by("").len(), 9, "空串不筛选");
+    assert_eq!(by("app")[0].point_id.as_deref(), Some("app"));
+    let plain = writes_of(&rig, "plain");
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].actor, None);
+    rig.engine.disconnect().await;
+}
+
+fn writes_of(rig: &support::Rig, point_id: &str) -> Vec<ly_plc::LogEntry> {
+    rig.logbook
+        .query(&LogQuery {
+            point_id: Some(point_id.into()),
+            categories: vec!["write".into()],
+            ..LogQuery::default()
+        })
+        .unwrap()
+        .items
+}
+
 #[test]
-fn logbook_created_by_0_3_gains_the_context_column_on_open() {
-    let db = std::env::temp_dir().join(format!("ly-plc-old-schema-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&db);
-    {
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
+fn logbook_from_older_versions_gains_the_missing_columns_on_open() {
+    let schemas = [
+        (
+            "0.3",
             "CREATE TABLE plc_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, level TEXT NOT NULL,
-             category TEXT NOT NULL, point_id TEXT, point_name TEXT, message TEXT NOT NULL, old_value TEXT, new_value TEXT);
-             INSERT INTO plc_log (ts, level, category, message) VALUES (1, 'info', 'connection', '旧记录');",
+             category TEXT NOT NULL, point_id TEXT, point_name TEXT, message TEXT NOT NULL, old_value TEXT, new_value TEXT);",
+        ),
+        (
+            "0.4",
+            "CREATE TABLE plc_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, level TEXT NOT NULL,
+             category TEXT NOT NULL, point_id TEXT, point_name TEXT, message TEXT NOT NULL, old_value TEXT, new_value TEXT,
+             context TEXT);",
+        ),
+    ];
+    for (version, schema) in schemas {
+        let context = (version == "0.4").then_some("requestSeq=7");
+        let db =
+            std::env::temp_dir().join(format!("ly-plc-schema-{version}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.execute(
+                "INSERT INTO plc_log (ts, level, category, message) VALUES (1, 'info', 'connection', '旧记录')",
+                [],
+            )
+            .unwrap();
+            if let Some(context) = context {
+                conn.execute("UPDATE plc_log SET context = ?1", [context])
+                    .unwrap();
+            }
+        }
+        let sink: ly_plc::EventSink = std::sync::Arc::new(|_| {});
+        let logbook = ly_plc::Logbook::open(&db, sink, 0).unwrap();
+        let page = logbook.query(&LogQuery::default()).unwrap();
+        assert_eq!(page.total, 1, "{version}");
+        let old = &page.items[0];
+        assert_eq!(
+            (
+                old.message.as_str(),
+                old.context.as_deref(),
+                old.actor.as_deref()
+            ),
+            ("旧记录", context, None),
+            "{version}"
+        );
+        drop(logbook);
+        let _ = std::fs::remove_file(&db);
+    }
+}
+
+#[test]
+fn concurrent_opens_upgrade_an_old_logbook_once() {
+    let db = std::env::temp_dir().join(format!("ly-plc-concurrent-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    // 0.4 建的库已经是 WAL 模式，这里只测补列的竞争。
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE plc_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, level TEXT NOT NULL,
+             category TEXT NOT NULL, point_id TEXT, point_name TEXT, message TEXT NOT NULL, old_value TEXT, new_value TEXT,
+             context TEXT);",
         )
         .unwrap();
+    let n = 8;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let sink: ly_plc::EventSink = Arc::new(|_| {});
+                barrier.wait();
+                ly_plc::Logbook::open(&db, sink, 0).map(drop)
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
     }
-    let sink: ly_plc::EventSink = std::sync::Arc::new(|_| {});
-    let logbook = ly_plc::Logbook::open(&db, sink, 0).unwrap();
-    let page = logbook.query(&LogQuery::default()).unwrap();
-    assert_eq!(page.total, 1);
-    assert_eq!(
-        (
-            page.items[0].message.as_str(),
-            page.items[0].context.as_deref()
-        ),
-        ("旧记录", None)
-    );
-    drop(logbook);
     let _ = std::fs::remove_file(&db);
 }

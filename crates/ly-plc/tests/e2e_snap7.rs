@@ -4,8 +4,10 @@
 //!
 //! ```text
 //! python -m venv .venv && .venv/Scripts/pip install "python-snap7>=3.2"
-//! LY_PLC_S7_PYTHON=.venv/Scripts/python.exe cargo test --test e2e_snap7 -- --ignored --nocapture
+//! LY_PLC_S7_PYTHON="$PWD/.venv/Scripts/python.exe" cargo test --test e2e_snap7 -- --ignored --nocapture
 //! ```
+//!
+//! `LY_PLC_S7_PYTHON` 写解释器的绝对路径：集成测试在 `crates/ly-plc` 下运行，相对路径会找不到。脚本取自仓库的 `tools/`，需要完整的源码 checkout，crate 发布包里没有。
 
 mod support;
 
@@ -39,7 +41,7 @@ impl Snap7 {
     }
 
     fn spawn(&mut self) {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/s7_server.py");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/s7_server.py");
         let child = Command::new(&self.python)
             .args([script, "--port", &self.port.to_string()])
             .stdin(Stdio::null())
