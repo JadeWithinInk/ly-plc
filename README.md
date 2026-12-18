@@ -108,6 +108,17 @@ agent.write_point_verified("result", &json!(2), VerifyOptions::default()).await?
 
 `with_actor` 返回带操作来源的视图，经它写入的日志（含写后读回不一致的警告）带 `actor` 列：`app`、`user`、`agent:<客户端>`。直接调用 `engine.write_point` 等方法的日志不带。按 `LogQuery { actor: Some("agent:claude-code".into()), .. }` 精确查询，`Some("agent".into())` 匹配全部 AI 客户端。0.4 及以前建的日志库在打开时补上 `actor` 列，旧记录为空。
 
+### 轮询观察者与交互记录
+
+```rust
+let id = engine.add_observer(Arc::new(|o: &Observation| match o {
+    Observation::Poll(frame) => { /* frame.values：本轮全部读数 */ }
+    Observation::LinkDown { session, .. } => { /* 连接轮次结束 */ }
+}));
+```
+
+观察者按轮询顺序收到每一轮（含 `poll_now`）的全部读数，在持有驱动锁期间同步调用，不能阻塞。`ly-plc-contract` 的 `ContractWatch::attach(&engine, &contract)` 就是这样对照约定旁观的：每次 `request` 交互写一条 `TransactionRecord` 到日志库的 `plc_transaction` 表（`Logbook::query_transactions` 按通道、序号、结果、关联上下文查询），心跳、版本、状态字、约束的问题写成 `contract` 类日志。
+
 ### 重拨统计
 
 `PlcStatus` 里：`dials`（`connect()` 以来的拨号总数）、`outage_dials`（本次掉线以来的拨号次数，含成功的那次；链路再次中断时清零，所以恢复后读到的就是这次恢复用了几次）、`last_dial_error`（最近一次拨号失败的原因，连接成功后保留）、`last_error`（最近一次进入 `Error` 状态的原因）。`connect()` 时全部清零。
@@ -119,7 +130,8 @@ Cargo workspace，按 [设计文档](docs/design/ai-assisted-plc.md) 分期加�
 | 路径 | 内容 |
 | --- | --- |
 | `crates/ly-plc` | 通讯库本身 |
-| `crates/ly-plc-contract` | PC–PLC 接口约定（YAML）：解析、静态检查、生成点位配置 |
+| `crates/ly-plc-contract` | PC–PLC 接口约定（YAML）：解析、静态检查、生成点位配置；旁观者（对照约定检查运行中的交互） |
+| `crates/ly-plc-tools` | 与传输方式无关的只读工具（`plc_status`、`plc_trace` 等），供业务软件的 MCP server 嵌入 |
 | `contracts/` | 约定文件，如 gluesight 协议 9 |
 | `tools/` | 各协议的 Python 测试服务端与 probe 配置 |
 

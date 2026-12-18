@@ -100,7 +100,7 @@ fn sized(t: DataType) -> Option<(IntRange, u32)> {
 }
 
 /// 序号的有效取值：声明的 `range`（缺省为类型范围），去掉 `none`。
-fn seq_domain(s: &Signal) -> Option<IntRange> {
+pub(crate) fn seq_domain(s: &Signal) -> Option<IntRange> {
     s.range.or(int_bounds(s.data_type))
 }
 
@@ -581,7 +581,7 @@ impl<'a> Checker<'a> {
     fn constraints(&mut self) {
         for (i, text) in self.c.constraints.iter().enumerate() {
             let at = format!("constraints[{i}]");
-            if let Err(e) = expr::parse(text).and_then(|e| expr::bind(&e, self.c)) {
+            if let Err(e) = expr::Constraint::compile(text, self.c) {
                 self.error(at, format!("「{text}」：{e}"));
             }
         }

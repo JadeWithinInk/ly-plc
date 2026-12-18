@@ -17,6 +17,7 @@
 5. **`poll: false`** 的点位不参与轮询、不能配 `edge`，可以 `read_now`；写入照常受 `access` 限制，只读点位写入返回 `Invalid`。
 6. **错误分类**：新的失败情况归入现有的 `PlcError` 变体，`is_link()` 只对确实需要重连的情况为真。调用方（包括 MCP 工具层）按 kind 判断，不解析错误文本。
 7. **日志关联上下文与操作来源**：`context` 取同一轮轮询的读数；换连接、断开、关联点位读失败时清空，任何操作遇到链路类错误时在断开连接的同时清空（不等轮询任务处理掉线）。`actor` 只来自 `PlcEngine::with_actor`，不要给未标注的写入填默认值。
+8. **轮询观察者**：`Observation::Poll` 在发布、计数之后、放开驱动锁之前同步发出，所以观察者按轮询顺序收到每一轮，不会与写入交错；观察者不能阻塞，也不能等待引擎。连接轮次（`session`）在连上时加一，连接结束（链路错误、手动断开、换连接）时发一次 `LinkDown`，同一轮次只发一次。
 
 ## 接口约定（`crates/ly-plc-contract`）
 
@@ -24,10 +25,17 @@
 - 语义问题放进 `Contract::check` 的报告（错误 / 警告，带 `signals.x` / `channels.y.z` 位置），不要在解析阶段报。
 - `contracts/gluesight-v9.yaml` 的生成结果必须与 gluesight `s7_phase1_config` 一致（`tests/gluesight_v9.rs`）；改生成逻辑或该文件时保持这个测试通过，gluesight 那边改了协议要同步期望值。
 - 设计文档第 5 节是约定格式的说明，改格式时同步。
+- 旁观者（`monitor.rs`）只读，不访问 PLC，只按轮询读数推进；所有时间（含它写的日志）取 `PollFrame.ts`，不读系统时钟，测试用合成的读数（`tests/monitor.rs`）。它在驱动锁内运行，不调用宿主代码：宿主的关联上下文由宿主用 `ContractWatch::correlate` 主动推送。新的时序判断要为"同一轮里同时看到的变化"写测试。交互结果的取值见 `monitor::outcome`，工具层和外部按它筛选，改名属于破坏性变更。
+
+## 工具层（`crates/ly-plc-tools`）
+
+- 与传输方式无关：不依赖任何 MCP 实现，宿主把 `specs()` 转成自己的工具清单，把 `plc_` 开头的调用转给 `call`。
+- 参数结构体带 `deny_unknown_fields` 并派生 `JsonSchema`，schema 由它生成；参数错误返回 `ToolError`，业务失败返回 `is_error: true` 的 `{error, kind}`。
+- 写类工具（P3）受 `Target` 与安全策略限制（设计文档第 9 节），限制在库里执行，不依赖提示词。
 
 ## 日志库
 
-- 表结构只加列，不改、不删列。新列在 `Logbook::open` 时对旧库补齐（`init_schema`，在 IMMEDIATE 写事务里查列和补列，避免多个进程同时打开时重复补列），并在 `tests/engine_s7.rs` 的旧库测试里加上该版本的建表语句。
+- 表结构只加列、加表，不改、不删列。新列在 `Logbook::open` 时对旧库补齐（`init_schema`，在 IMMEDIATE 写事务里查列和补列，避免多个进程同时打开时重复补列），并在 `tests/engine_s7.rs` 的旧库测试里加上该版本的建表语句。
 - `LogEntry` / `LogQuery` 加字段属于破坏性变更（外部有结构体字面量），写进 CHANGELOG。
 
 ## 测试

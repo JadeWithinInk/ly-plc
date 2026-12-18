@@ -43,6 +43,8 @@ pub enum Category {
     Edge,
     Error,
     Config,
+    /// 对照接口约定发现的问题（违反约束、非法状态转换等），由上层的约定旁观者写入。
+    Contract,
 }
 
 impl Category {
@@ -54,6 +56,7 @@ impl Category {
             Category::Edge => "edge",
             Category::Error => "error",
             Category::Config => "config",
+            Category::Contract => "contract",
         }
     }
 }
@@ -151,6 +154,77 @@ pub struct LogQuery {
     pub offset: Option<u32>,
 }
 
+/// 一次交互（如带序号的请求/应答）的记录，写在 `plc_transaction` 表。
+///
+/// 库不解释各字段的含义，由上层（如 `ly-plc-contract` 的旁观者）填写。交互由（`channel`、`seq`、`start_ts`）唯一确定，
+/// 序号会回绕、会随 PLC 重启重置。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionRecord {
+    /// 写入后由日志库分配，写入时忽略。
+    pub id: i64,
+    pub channel: String,
+    pub seq: Option<i64>,
+    /// 连接轮次，见 [`PollFrame::session`](crate::PollFrame::session)。
+    pub session: u64,
+    pub start_ts: i64,
+    pub end_ts: Option<i64>,
+    /// 结果，如 `completed`、`timeout`、`lost`。
+    pub outcome: String,
+    /// 结论或出错说明。
+    pub message: String,
+    /// 各阶段及其时间，按发生先后排列。
+    pub phases: Vec<TransactionPhase>,
+    pub request: serde_json::Map<String, serde_json::Value>,
+    pub response: serde_json::Map<String, serde_json::Value>,
+    /// 关联上下文，如宿主的 `cycle_id`。
+    pub context: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransactionPhase {
+    pub name: String,
+    pub ts: i64,
+}
+
+impl TransactionRecord {
+    /// 交互 ID：`{channel}#{seq}`，没有序号时只有通道名。
+    pub fn key(&self) -> String {
+        match self.seq {
+            Some(seq) => format!("{}#{seq}", self.channel),
+            None => self.channel.clone(),
+        }
+    }
+
+    pub fn phase(&self, name: &str) -> Option<i64> {
+        self.phases.iter().find(|p| p.name == name).map(|p| p.ts)
+    }
+}
+
+/// 交互记录查询，结果按开始时间从新到旧。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct TransactionQuery {
+    /// 开始时间不早于。
+    pub start: Option<i64>,
+    /// 开始时间不晚于。
+    pub end: Option<i64>,
+    pub channel: Option<String>,
+    pub seq: Option<i64>,
+    /// 按关联上下文精确匹配。
+    pub context: Option<String>,
+    /// 只看这些结果，空表示全部。
+    pub outcomes: Vec<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub struct TransactionPage {
+    pub total: i64,
+    pub items: Vec<TransactionRecord>,
+}
+
 #[derive(Serialize)]
 pub struct LogPage {
     pub total: i64,
@@ -163,8 +237,13 @@ pub struct HistorySample {
     pub value: Option<String>,
 }
 
+enum Record {
+    Log(LogEntry),
+    Transaction(TransactionRecord),
+}
+
 pub struct Logbook {
-    tx: Sender<LogEntry>,
+    tx: Sender<Record>,
     reader: Mutex<Connection>,
     retention_days: Arc<AtomicU32>,
 }
@@ -185,6 +264,23 @@ CREATE TABLE IF NOT EXISTS plc_log (
 );
 CREATE INDEX IF NOT EXISTS idx_plc_log_ts ON plc_log(ts);
 CREATE INDEX IF NOT EXISTS idx_plc_log_point ON plc_log(point_id, ts);
+CREATE TABLE IF NOT EXISTS plc_transaction (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    seq INTEGER,
+    session INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER,
+    outcome TEXT NOT NULL,
+    message TEXT NOT NULL,
+    phases TEXT NOT NULL,
+    request TEXT NOT NULL,
+    response TEXT NOT NULL,
+    context TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_plc_transaction_start ON plc_transaction(start_ts);
+CREATE INDEX IF NOT EXISTS idx_plc_transaction_key ON plc_transaction(channel, seq, start_ts);
+CREATE INDEX IF NOT EXISTS idx_plc_transaction_outcome ON plc_transaction(outcome, start_ts);
 ";
 
 /// 建表，旧库缺列时补上空列（0.3 及以前没有 context，0.4 及以前没有 actor），旧记录为空。
@@ -234,6 +330,33 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<LogEntry> {
     })
 }
 
+fn json_column<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row,
+    i: usize,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(i)?;
+    serde_json::from_str(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn row_to_transaction(row: &rusqlite::Row) -> rusqlite::Result<TransactionRecord> {
+    Ok(TransactionRecord {
+        id: row.get(0)?,
+        channel: row.get(1)?,
+        seq: row.get(2)?,
+        session: row.get::<_, i64>(3)? as u64,
+        start_ts: row.get(4)?,
+        end_ts: row.get(5)?,
+        outcome: row.get(6)?,
+        message: row.get(7)?,
+        phases: json_column(row, 8)?,
+        request: json_column(row, 9)?,
+        response: json_column(row, 10)?,
+        context: row.get(11)?,
+    })
+}
+
 impl Logbook {
     pub fn open(path: &Path, sink: EventSink, retention_days: u32) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
@@ -257,7 +380,74 @@ impl Logbook {
     }
 
     pub fn log(&self, entry: LogEntry) {
-        let _ = self.tx.send(entry);
+        let _ = self.tx.send(Record::Log(entry));
+    }
+
+    /// 写入一条交互记录（异步，与日志同一个写入线程）。
+    pub fn record_transaction(&self, record: TransactionRecord) {
+        let _ = self.tx.send(Record::Transaction(record));
+    }
+
+    pub fn query_transactions(&self, q: &TransactionQuery) -> Result<TransactionPage, String> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<SqlValue> = Vec::new();
+        if let Some(s) = q.start {
+            clauses.push("start_ts >= ?".into());
+            args.push(SqlValue::Integer(s));
+        }
+        if let Some(e) = q.end {
+            clauses.push("start_ts <= ?".into());
+            args.push(SqlValue::Integer(e));
+        }
+        if let Some(c) = q.channel.as_ref().filter(|s| !s.is_empty()) {
+            clauses.push("channel = ?".into());
+            args.push(SqlValue::Text(c.clone()));
+        }
+        if let Some(seq) = q.seq {
+            clauses.push("seq = ?".into());
+            args.push(SqlValue::Integer(seq));
+        }
+        if let Some(c) = q.context.as_ref().filter(|s| !s.is_empty()) {
+            clauses.push("context = ?".into());
+            args.push(SqlValue::Text(c.clone()));
+        }
+        if !q.outcomes.is_empty() {
+            clauses.push(format!(
+                "outcome IN ({})",
+                vec!["?"; q.outcomes.len()].join(",")
+            ));
+            args.extend(q.outcomes.iter().map(|v| SqlValue::Text(v.clone())));
+        }
+        let filter = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let limit = q.limit.unwrap_or(50).clamp(1, 1000) as i64;
+        let offset = q.offset.unwrap_or(0) as i64;
+
+        let conn = self.reader.lock().unwrap();
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM plc_transaction {filter}"),
+                params_from_iter(args.iter()),
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        args.push(SqlValue::Integer(limit));
+        args.push(SqlValue::Integer(offset));
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, channel, seq, session, start_ts, end_ts, outcome, message, phases, request, response, context \
+                 FROM plc_transaction {filter} ORDER BY start_ts DESC, id DESC LIMIT ? OFFSET ?"
+            ))
+            .map_err(|e| e.to_string())?;
+        let items = stmt
+            .query_map(params_from_iter(args.iter()), row_to_transaction)
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        Ok(TransactionPage { total, items })
     }
 
     pub fn set_retention(&self, days: u32) {
@@ -382,6 +572,39 @@ fn purge(conn: &Connection, days: u32) {
     }
     let cutoff = now_ms() - days as i64 * 86_400_000;
     let _ = conn.execute("DELETE FROM plc_log WHERE ts < ?1", params![cutoff]);
+    let _ = conn.execute(
+        "DELETE FROM plc_transaction WHERE start_ts < ?1",
+        params![cutoff],
+    );
+}
+
+/// 交互记录与日志分开提交，一边写入失败不会连累另一边。
+fn insert_transactions(
+    conn: &mut Connection,
+    transactions: &[TransactionRecord],
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO plc_transaction (channel, seq, session, start_ts, end_ts, outcome, message, phases, request, response, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for t in transactions {
+            stmt.execute(params![
+                t.channel,
+                t.seq,
+                t.session as i64,
+                t.start_ts,
+                t.end_ts,
+                t.outcome,
+                t.message,
+                json(&t.phases),
+                json(&t.request),
+                json(&t.response),
+                t.context
+            ])?;
+        }
+    }
+    tx.commit()
 }
 
 fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> rusqlite::Result<()> {
@@ -409,9 +632,13 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> rusqlite::Resu
     tx.commit()
 }
 
+fn json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
 fn writer_loop(
     mut conn: Connection,
-    rx: Receiver<LogEntry>,
+    rx: Receiver<Record>,
     sink: EventSink,
     retention: Arc<AtomicU32>,
 ) {
@@ -426,16 +653,30 @@ fn writer_loop(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let mut batch = vec![first];
-        while batch.len() < 500 {
-            match rx.try_recv() {
-                Ok(e) => batch.push(e),
-                Err(_) => break,
+        let mut batch = Vec::new();
+        let mut transactions = Vec::new();
+        let mut next = Some(first);
+        while let Some(record) = next {
+            match record {
+                Record::Log(e) => batch.push(e),
+                Record::Transaction(t) => transactions.push(t),
+            }
+            next = if batch.len() + transactions.len() < 500 {
+                rx.try_recv().ok()
+            } else {
+                None
+            };
+        }
+        if !transactions.is_empty() {
+            if let Err(e) = insert_transactions(&mut conn, &transactions) {
+                eprintln!("PLC 交互记录写入失败: {e}");
             }
         }
-        match insert_batch(&mut conn, &mut batch) {
-            Ok(()) => sink(PlcEvent::Logs(batch)),
-            Err(e) => eprintln!("PLC 日志写入失败: {e}"),
+        if !batch.is_empty() {
+            match insert_batch(&mut conn, &mut batch) {
+                Ok(()) => sink(PlcEvent::Logs(batch)),
+                Err(e) => eprintln!("PLC 日志写入失败: {e}"),
+            }
         }
     }
 }
