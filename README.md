@@ -158,6 +158,8 @@ cargo run --example probe -- config.json 点位ID=值 ...
 
 ## 测试
 
+提交 PR、推送到 `main` 或手动运行 CI 时，GitHub Actions 在 Ubuntu 24.04 上并行执行两组检查。一组检查格式并对全部目标运行 Clippy，另一组运行整个工作区的测试和 Snap7 本机回环测试。两组分别缓存 Rust 依赖，只有 `main` 推送会更新 Rust 缓存。测试无需连接真实 PLC。
+
 ```bash
 cargo test                       # 单测 + 对着进程内 S7 测试服务端（tests/support）的集成测试
 LY_PLC_S7_PYTHON=<装了 python-snap7 的 python 的绝对路径> cargo test --test e2e_snap7 -- --ignored --nocapture
