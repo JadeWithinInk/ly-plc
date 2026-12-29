@@ -9,6 +9,25 @@ python -m venv .venv
 .venv/Scripts/pip install -r tools/requirements.txt   # Linux/macOS: .venv/bin/pip
 ```
 
+## 回环测试
+
+在仓库根目录使用 Python 3.12 的虚拟环境。CI 使用 `requirements-ci.txt` 锁定版本和 wheel 的 SHA-256，升级依赖时要同步更新哈希并复测三种协议。
+
+```bash
+.venv/bin/python -m pip install --only-binary=:all: --require-hashes -r tools/requirements-ci.txt
+LY_PLC_TEST_PYTHON="$PWD/.venv/bin/python" cargo test -p ly-plc --locked --no-fail-fast --test e2e_snap7 --test e2e_mc_modbus -- --include-ignored --nocapture
+```
+
+Windows PowerShell 可直接使用上面创建的虚拟环境。
+
+```powershell
+$env:LY_PLC_TEST_PYTHON = (Resolve-Path -LiteralPath '.venv\Scripts\python.exe').Path
+& $env:LY_PLC_TEST_PYTHON -m pip install --only-binary=:all: --require-hashes -r tools/requirements-ci.txt
+cargo test -p ly-plc --locked --no-fail-fast --test e2e_snap7 --test e2e_mc_modbus -- --include-ignored --nocapture
+```
+
+测试自动启动和关闭服务端。S7 检查写后确认、错误分类和断线重连，Modbus 检查寄存器字序、位写入和只读保护，MC 检查字设备和位设备读写。单跑 S7 仍可使用 `LY_PLC_S7_PYTHON`。解释器路径须为绝对路径，脚本和配置来自完整源码仓库。
+
 ## 测试服务端
 
 | 脚本 | 协议 | 默认端口 | 预置数据 |

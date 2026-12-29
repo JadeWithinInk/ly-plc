@@ -267,6 +267,10 @@ async fn transactions_trace_and_logs() {
     assert!(pos("seq 0 → 1") < pos("result 0(none) → 1(ok)"));
     assert!(pos("result 0(none) → 1(ok)") < pos("ack 0 → 1"));
     assert!(pos("ack 0 → 1") <= pos("job#1 acked"));
+    assert_eq!(
+        trace["events"][pos("ack 0 → 1")]["ts"],
+        trace["events"][pos("job#1 acked")]["ts"]
+    );
     assert!(pos("ack 写入 1") < pos("ack 0 → 1"));
     assert!(texts.iter().all(|t| !t.starts_with("spare")), "{texts:#?}");
     let latest = rig.call("plc_trace", json!({ "transaction": "job" })).await;

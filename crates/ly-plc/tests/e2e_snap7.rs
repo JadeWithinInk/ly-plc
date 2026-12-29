@@ -11,76 +11,16 @@
 
 mod support;
 
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ly_plc::{DataType, LinkState, PlcError, PlcValue, VerifyOptions};
 use serde_json::json;
-use support::{config, point, rig, wait_until};
-
-struct Snap7 {
-    python: String,
-    port: u16,
-    child: Option<Child>,
-}
-
-impl Snap7 {
-    fn start(python: &str) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut s = Self {
-            python: python.into(),
-            port,
-            child: None,
-        };
-        s.spawn();
-        s
-    }
-
-    fn spawn(&mut self) {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/s7_server.py");
-        let child = Command::new(&self.python)
-            .args([script, "--port", &self.port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("start tools/s7_server.py");
-        self.child = Some(child);
-        let started = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "snap7 server did not start"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn kill(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for Snap7 {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
+use support::{config, point, python::PythonServer, rig, wait_until};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs python-snap7; see the module docs"]
 async fn new_capabilities_against_python_snap7() {
-    let Ok(python) = std::env::var("LY_PLC_S7_PYTHON") else {
-        panic!("set LY_PLC_S7_PYTHON to a python with python-snap7 installed");
-    };
-    let mut server = Snap7::start(&python);
+    let mut server = PythonServer::start("s7_server.py");
     let mut mirror = point("mirror", "DB2.DBB0.42", DataType::Bytes);
     mirror.poll = false;
     let rig = rig(config(
@@ -164,7 +104,14 @@ async fn new_capabilities_against_python_snap7() {
         rig.engine.values()["i16"].error,
         Some(PlcError::Offline(_))
     ));
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    wait_until("failed redial", Duration::from_secs(5), || {
+        rig.engine
+            .status()
+            .last_dial_error
+            .as_ref()
+            .is_some_and(PlcError::is_link)
+    })
+    .await;
     server.spawn();
     let polls = rig.engine.status().poll_count;
     wait_until("recovery", Duration::from_secs(10), || {

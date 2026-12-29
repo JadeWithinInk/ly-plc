@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod python;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +30,7 @@ pub enum Mode {
     Normal,
     /// COTP 连接请求回一个非 CC 的应答：拨号失败、错误类型是 `Rejected`。
     RejectCotp,
+    Delay,
     /// 收请求但永远不回：客户端超时。
     Stall,
 }
@@ -190,6 +193,9 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>, mut kill: watch:
         if mode == Mode::Stall {
             continue;
         }
+        if mode == Mode::Delay {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let reply = if frame.get(5) == Some(&0xE0) {
             let mut cc = frame.clone();
             cc[5] = if mode == Mode::RejectCotp { 0x80 } else { 0xD0 };
@@ -313,12 +319,31 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Rig {
     pub engine: PlcEngine,
     pub logbook: Arc<Logbook>,
-    db: PathBuf,
+    _db: TestDb,
 }
 
-impl Drop for Rig {
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn create() -> Self {
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "ly-plc-test-{}-{}.db",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::File::create_new(&path) {
+                Ok(_) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("创建测试数据库 {} 失败: {e}", path.display()),
+            }
+        }
+    }
+}
+
+impl Drop for TestDb {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.db);
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -350,19 +375,15 @@ pub fn config(port: u16, poll_interval_ms: u64, points: Vec<PlcPoint>) -> PlcCon
 }
 
 pub fn rig(config: PlcConfig) -> Rig {
-    let db = std::env::temp_dir().join(format!(
-        "ly-plc-test-{}-{}.db",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let db = TestDb::create();
     let sink: EventSink = Arc::new(|_| {});
     config.validate().expect("test config must be valid");
-    let logbook = Arc::new(Logbook::open(&db, sink.clone(), 1).unwrap());
+    let logbook = Arc::new(Logbook::open(&db.0, sink.clone(), 1).unwrap());
     let engine = PlcEngine::new(config, logbook.clone(), sink);
     Rig {
         engine,
         logbook,
-        db,
+        _db: db,
     }
 }
 

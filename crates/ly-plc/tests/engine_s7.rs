@@ -14,6 +14,7 @@ use serde_json::json;
 use support::{config, point, rig, wait_until, Mode, Read, S7Server, AREA_DB};
 
 const SLOW_POLL_MS: u64 = 2_000;
+const RECONNECT_TEST_POLL_MS: u64 = 1_000;
 
 fn verify(attempts: u32) -> VerifyOptions {
     VerifyOptions {
@@ -304,7 +305,7 @@ async fn unpolled_points_are_written_but_never_polled() {
     assert_eq!(rig.engine.values().len(), 1);
 
     // 日志里没有它们的读取错误（按需读不记日志）。
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    disconnect_and_wait_for_log(&rig).await;
     let errors = rig
         .logbook
         .query(&LogQuery {
@@ -313,7 +314,6 @@ async fn unpolled_points_are_written_but_never_polled() {
         })
         .unwrap();
     assert_eq!(errors.total, 0, "{:?}", errors.items);
-    rig.engine.disconnect().await;
 }
 
 #[test]
@@ -520,7 +520,7 @@ async fn timeout_on_demand_tears_the_link_down_and_reconnects() {
     let server = S7Server::start().await;
     let rig = rig(config(
         server.port,
-        SLOW_POLL_MS,
+        RECONNECT_TEST_POLL_MS,
         vec![point("a", "DB1.DBB0", DataType::U8)],
     ));
     rig.start().await;
@@ -654,6 +654,73 @@ async fn dial_statistics_track_each_outage() {
 // ---- 日志关联上下文 ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_logs_keep_the_sample_timestamp_across_a_slow_read() {
+    let server = S7Server::start().await;
+    let mut flag = point("flag", "DB1.DBX0.0", DataType::Bool);
+    flag.edge = EdgeMode::Rising;
+    let rig = rig(config(server.port, SLOW_POLL_MS, vec![flag]));
+    rig.start().await;
+    server.set_mode(Mode::Delay);
+    server.set_db(1, 0, &[1]);
+    rig.engine.poll_now().await.unwrap();
+    let sample = rig.engine.values()["flag"].ts;
+    disconnect_and_wait_for_log(&rig).await;
+    let logs = rig
+        .logbook
+        .query(&LogQuery {
+            point_id: Some("flag".into()),
+            limit: Some(2),
+            ..LogQuery::default()
+        })
+        .unwrap()
+        .items;
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].category, "edge");
+    assert_eq!(logs[1].category, "value");
+    assert_eq!(logs[0].ts, sample);
+    assert_eq!(logs[1].ts, sample);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_error_log_matches_the_poll_frame_even_when_the_read_is_slow() {
+    let server = S7Server::start().await;
+    server.set_mode(Mode::Delay);
+    let rig = rig(config(
+        server.port,
+        SLOW_POLL_MS,
+        vec![point("missing", "DB9.DBW0", DataType::U16)],
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    rig.engine.add_observer(Arc::new(move |o: &Observation| {
+        if let Observation::Poll(frame) = o {
+            let _ = tx.send(frame.ts);
+        }
+    }));
+    rig.start().await;
+    let sample = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rig.engine.values()["missing"].error,
+        Some(PlcError::Rejected(_))
+    ));
+    rig.engine.poll_now().await.unwrap();
+    assert_eq!(rig.engine.values()["missing"].ts, sample);
+    disconnect_and_wait_for_log(&rig).await;
+    let errors = rig
+        .logbook
+        .query(&LogQuery {
+            point_id: Some("missing".into()),
+            categories: vec!["error".into()],
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(errors.total, 1);
+    assert_eq!(errors.items[0].ts, sample);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_context_tags_changes_and_writes_with_the_context_point_read_in_the_same_poll() {
     let server = S7Server::start().await;
     let mut flag = point("flag", "DB1.DBX4.0", DataType::Bool);
@@ -709,18 +776,28 @@ async fn log_context_tags_changes_and_writes_with_the_context_point_read_in_the_
         .iter()
         .all(|e| e.point_id.as_deref() != Some("flag")));
 
+    let last = disconnect_and_wait_for_log(&rig).await;
+    assert_eq!(last.context, None, "断开后不再附带上下文");
+}
+
+async fn disconnect_and_wait_for_log(rig: &support::Rig) -> ly_plc::LogEntry {
     rig.engine.disconnect().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let last = rig
-        .logbook
-        .query(&LogQuery {
-            limit: Some(1),
-            ..LogQuery::default()
-        })
-        .unwrap()
-        .items;
-    assert_eq!(last[0].category, "connection");
-    assert_eq!(last[0].context, None, "断开后不再附带上下文");
+    let mut last = None;
+    wait_until("disconnect log", Duration::from_secs(3), || {
+        last = rig
+            .logbook
+            .query(&LogQuery {
+                limit: Some(1),
+                ..LogQuery::default()
+            })
+            .unwrap()
+            .items
+            .pop();
+        last.as_ref()
+            .is_some_and(|e| e.category == "connection" && e.message == "手动断开连接")
+    })
+    .await;
+    last.unwrap()
 }
 
 fn context_logs(rig: &support::Rig, context: &str) -> Vec<ly_plc::LogEntry> {
@@ -1130,7 +1207,7 @@ async fn on_demand_link_error_and_connection_switch_each_end_the_session_once() 
     let server = S7Server::start().await;
     let other = S7Server::start().await;
     let points = vec![point("a", "DB1.DBB0", DataType::U8)];
-    let rig = rig(config(server.port, SLOW_POLL_MS, points.clone()));
+    let rig = rig(config(server.port, RECONNECT_TEST_POLL_MS, points.clone()));
     let downs = link_downs(&rig);
     rig.start().await;
 
@@ -1150,7 +1227,7 @@ async fn on_demand_link_error_and_connection_switch_each_end_the_session_once() 
     );
 
     rig.engine
-        .apply_config(config(other.port, SLOW_POLL_MS, points))
+        .apply_config(config(other.port, RECONNECT_TEST_POLL_MS, points))
         .await
         .unwrap();
     assert_eq!(*downs.lock().unwrap(), vec![1, 2]);

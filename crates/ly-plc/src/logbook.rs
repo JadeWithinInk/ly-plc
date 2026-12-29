@@ -103,9 +103,18 @@ pub struct LogEntry {
 
 impl LogEntry {
     pub fn new(level: Level, category: Category, message: impl Into<String>) -> Self {
+        Self::at(now_ms(), level, category, message)
+    }
+
+    pub(crate) fn at(
+        ts: i64,
+        level: Level,
+        category: Category,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             id: 0,
-            ts: now_ms(),
+            ts,
             level: level.as_str().into(),
             category: category.as_str().into(),
             point_id: None,
