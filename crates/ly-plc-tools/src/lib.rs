@@ -102,7 +102,7 @@ impl fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 /// 工具结果。返回给 MCP 客户端时 `content` 既作为 JSON 文本，也作为 `structuredContent`；
-/// 业务失败时 `is_error` 为真，`content` 为 `{error, kind}`，`kind` 来自 [`PlcError::kind`] 或工具层自己的分类。
+/// 业务失败时 `is_error` 为真，`content` 为 `{error, kind}`，`kind` 来自 [`PlcError::kind`](ly_plc::PlcError::kind) 或工具层自己的分类。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolOutcome {

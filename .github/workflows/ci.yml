@@ -29,24 +29,44 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - if: matrix.check == 'quality'
+      - name: Rust 格式
+        if: matrix.check == 'quality'
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ matrix.check }}
+          cache-bin: false
           save-if: ${{ github.event_name == 'push' }}
-      - if: matrix.check == 'quality'
+      - name: Clippy 全部目标
+        if: matrix.check == 'quality'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - if: matrix.check == 'tests'
-        run: cargo test --workspace --locked
+      - name: 检查工作区 API 文档
+        if: matrix.check == 'quality'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: 工作区测试
+        if: matrix.check == 'tests'
+        env:
+          RUST_BACKTRACE: '1'
+        run: cargo test --workspace --locked --no-fail-fast
       - if: matrix.check == 'tests'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: tools/requirements.txt
-      - name: Snap7 本机回环测试
+          cache-dependency-path: tools/requirements-ci.txt
+      - name: 安装并校验回环测试依赖
         if: matrix.check == 'tests'
-        run: |
-          python -m pip install -r tools/requirements.txt
-          LY_PLC_S7_PYTHON="$(command -v python)" cargo test --locked --test e2e_snap7 -- --ignored --nocapture
+        run: >-
+          python -m pip install --disable-pip-version-check --only-binary=:all:
+          --require-hashes -r tools/requirements-ci.txt
+      - name: S7、Modbus TCP、三菱 MC 本机回环测试
+        if: matrix.check == 'tests'
+        timeout-minutes: 3
+        env:
+          RUST_BACKTRACE: '1'
+        run: >-
+          LY_PLC_TEST_PYTHON="$(command -v python)"
+          cargo test -p ly-plc --locked --no-fail-fast --test e2e_snap7 --test e2e_mc_modbus
+          -- --include-ignored --nocapture

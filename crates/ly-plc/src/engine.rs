@@ -644,8 +644,13 @@ impl Shared {
         if let Some(err) = &new.error {
             if old.is_none_or(|o| o.error.as_ref() != Some(err)) {
                 self.log(
-                    LogEntry::new(Level::Warn, Category::Error, format!("读取失败：{err}"))
-                        .point(&p.id, &p.name),
+                    LogEntry::at(
+                        new.ts,
+                        Level::Warn,
+                        Category::Error,
+                        format!("读取失败：{err}"),
+                    )
+                    .point(&p.id, &p.name),
                 );
             }
             return;
@@ -656,7 +661,7 @@ impl Shared {
             let old_text = ov.map(|v| v.display());
             let message = format!("{} → {}", old_text.as_deref().unwrap_or("--"), nv.display());
             self.log(
-                LogEntry::new(Level::Info, Category::Value, message)
+                LogEntry::at(new.ts, Level::Info, Category::Value, message)
                     .point(&p.id, &p.name)
                     .values(old_text, Some(nv.display())),
             );
@@ -674,7 +679,9 @@ impl Shared {
         };
         if wanted {
             let label = if is { "上升沿" } else { "下降沿" };
-            self.log(LogEntry::new(Level::Info, Category::Edge, label).point(&p.id, &p.name));
+            self.log(
+                LogEntry::at(new.ts, Level::Info, Category::Edge, label).point(&p.id, &p.name),
+            );
             self.emit(PlcEvent::Edge(EdgeEvent {
                 point_id: p.id.clone(),
                 point_name: p.name.clone(),

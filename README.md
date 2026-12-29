@@ -119,6 +119,8 @@ let id = engine.add_observer(Arc::new(|o: &Observation| match o {
 
 观察者按轮询顺序收到每一轮（含 `poll_now`）的全部读数，在持有驱动锁期间同步调用，不能阻塞。`ly-plc-contract` 的 `ContractWatch::attach(&engine, &contract)` 就是这样对照约定旁观的：每次 `request` 交互写一条 `TransactionRecord` 到日志库的 `plc_transaction` 表（`Logbook::query_transactions` 按通道、序号、结果、关联上下文查询），心跳、版本、状态字、约束的问题写成 `contract` 类日志。
 
+从 ly-plc 0.5.1 起，轮询产生的值变化、边沿和点位读取错误日志都使用同一轮的 `PollFrame.ts`。写入和连接日志仍使用各自的事件时间。
+
 ### 重拨统计
 
 `PlcStatus` 里：`dials`（`connect()` 以来的拨号总数）、`outage_dials`（本次掉线以来的拨号次数，含成功的那次；链路再次中断时清零，所以恢复后读到的就是这次恢复用了几次）、`last_dial_error`（最近一次拨号失败的原因，连接成功后保留）、`last_error`（最近一次进入 `Error` 状态的原因）。`connect()` 时全部清零。
@@ -158,13 +160,16 @@ cargo run --example probe -- config.json 点位ID=值 ...
 
 ## 测试
 
-提交 PR、推送到 `main` 或手动运行 CI 时，GitHub Actions 在 Ubuntu 24.04 上并行执行两组检查。一组检查格式并对全部目标运行 Clippy，另一组运行整个工作区的测试和 Snap7 本机回环测试。两组分别缓存 Rust 依赖，只有 `main` 推送会更新 Rust 缓存。测试无需连接真实 PLC。
+提交 PR、推送到 `main` 或手动运行 CI 时，GitHub Actions 在 Ubuntu 24.04 上并行执行两组检查，只有推送到 `main` 时才更新各组的 Rust 缓存。
+
+- `quality` 检查格式、全部目标的 Clippy 警告和工作区 API 文档中的失效链接等问题。
+- `tests` 先运行工作区测试，再用 Python 3.12 启动 S7、Modbus TCP 和三菱 MC 测试服务端。三个服务都只监听 `127.0.0.1` 上的临时端口，无需连接真实 PLC。
 
 ```bash
-cargo test                       # 单测 + 对着进程内 S7 测试服务端（tests/support）的集成测试
-LY_PLC_S7_PYTHON=<装了 python-snap7 的 python 的绝对路径> cargo test --test e2e_snap7 -- --ignored --nocapture
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo test --workspace --locked --no-fail-fast
 ```
 
-`LY_PLC_S7_PYTHON` 写解释器的绝对路径：集成测试在 `crates/ly-plc` 下运行，相对路径会找不到。脚本取自仓库的 `tools/`，需要完整的源码 checkout，crate 发布包里没有。
-
-`tests/support` 是只实现驱动所需报文的 S7 服务端，能记录每次读请求、拒绝 COTP、只收不回、掐断连接、写入后改回原值；`e2e_snap7` 对着 `tools/s7_server.py` 跑同样的能力。
+常规测试包括进程内 S7 服务端的超时、断线和重连用例。Python 回环用例默认忽略，见[运行三种协议的回环测试](tools/README.md#回环测试)。
